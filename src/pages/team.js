@@ -1,10 +1,10 @@
 /**
  * Project Mafia — Team & Staff Management (Admin Only)
- * Add, edit, or remove workers, set 4-digit PINs, and monitor workload
+ * Add, edit, or remove workers, set salted PIN hashes, and monitor workload
  */
-import { getAll, add, update, remove, getWorkTasks } from '../db.js';
-import { getCurrentUser, isAdmin } from '../auth.js';
-import { showToast, showConfirm, formatDate } from '../utils.js';
+import { getAll, add, update, remove } from '../db.js';
+import { isAdmin, hashPin } from '../auth.js';
+import { showToast, showConfirm, escapeHtml, sanitizeCssColor, normalizeId, idsEqual, getDisplayId } from '../utils.js';
 
 let currentMembers = [];
 
@@ -62,6 +62,7 @@ export async function initTeamPage() {
 }
 
 async function loadTeamMembers() {
+  if (!isAdmin()) return;
   const [members, tasks] = await Promise.all([
     getAll('teamMembers'),
     getAll('workTasks')
@@ -84,41 +85,41 @@ async function loadTeamMembers() {
 
   tbody.innerHTML = members.map(m => {
     const isMemberAdmin = m.role === 'admin';
-    const activeTasksCount = tasks.filter(t => t.assignedToId === m.id && t.status !== 'completed').length;
-    const color = m.avatarColor || (isMemberAdmin ? '#8b5cf6' : '#3b82f6');
+    const activeTasksCount = tasks.filter(t => idsEqual(t.assignedToId, m.id) && t.status !== 'completed').length;
+    const defaultColor = isMemberAdmin ? '#8b5cf6' : '#3b82f6';
+    const color = sanitizeCssColor(m.avatarColor, defaultColor);
+    const displayName = m.name || m.username || '?';
+    const isHashed = typeof m.pinHash === 'string' && m.pinHash.startsWith('sha256$');
 
     return `
-      <tr data-id="${m.id}">
+      <tr data-id="${escapeHtml(m.id)}">
         <td class="cell-name">
           <div style="display:flex; align-items:center; gap:10px;">
             <div class="staff-card-avatar" style="background:${color}; width:32px; height:32px; font-size:14px;">
-              ${m.name.charAt(0).toUpperCase()}
+              ${escapeHtml(displayName.charAt(0).toUpperCase())}
             </div>
             <div>
-              <div style="font-weight:600;">${m.name}</div>
-              <div style="font-size:0.7rem; color:var(--text-tertiary);">ID #${m.id}</div>
+              <div style="font-weight:600;">${escapeHtml(displayName)}</div>
+              <div style="font-size:0.7rem; color:var(--text-tertiary);">ID #${escapeHtml(getDisplayId(m))}</div>
             </div>
           </div>
         </td>
-        <td><code>${m.username}</code></td>
+        <td><code>${escapeHtml(m.username)}</code></td>
         <td>
           <span class="staff-badge ${isMemberAdmin ? 'admin' : 'worker'}">
             ${isMemberAdmin ? '👑 Admin' : '🔧 Worker'}
           </span>
         </td>
-        <td class="cell-secondary">${m.specialty || 'General'}</td>
+        <td class="cell-secondary">${escapeHtml(m.specialty || 'General')}</td>
         <td>
           <span class="badge ${activeTasksCount > 2 ? 'badge-urgent' : 'badge-type'}">
             ${activeTasksCount} active task${activeTasksCount !== 1 ? 's' : ''}
           </span>
         </td>
         <td>
-          <div style="display:flex; align-items:center; gap:6px;">
-            <span class="pin-display" data-pin="${m.pin}">••••</span>
-            <button class="btn-icon-sm toggle-pin-visibility" title="Show/Hide PIN" style="color:var(--text-tertiary); padding:2px;">
-              <span class="material-icons-round" style="font-size:15px;">visibility</span>
-            </button>
-          </div>
+          <span class="badge ${isHashed ? 'badge-type' : 'badge-urgent'}" title="${isHashed ? 'PIN stored as salted SHA-256 hash' : 'Legacy unhashed PIN — edit member to upgrade'}">
+            ${isHashed ? '🔒 Salted Hash' : '⚠️ Legacy PIN'}
+          </span>
         </td>
         <td>
           <span class="status-badge ${m.active !== false ? 'delivered' : 'waiting'}">
@@ -127,11 +128,11 @@ async function loadTeamMembers() {
         </td>
         <td>
           <div class="row-actions">
-            <button title="Edit Member" class="edit-member" data-id="${m.id}">
+            <button title="Edit Member" class="edit-member" data-id="${escapeHtml(m.id)}">
               <span class="material-icons-round">edit</span>
             </button>
             ${m.id !== 1 ? `
-              <button title="Delete Member" class="delete delete-member" data-id="${m.id}">
+              <button title="Delete Member" class="delete delete-member" data-id="${escapeHtml(m.id)}">
                 <span class="material-icons-round">delete</span>
               </button>
             ` : ''}
@@ -148,32 +149,19 @@ function bindTeamEvents() {
   });
 
   document.getElementById('team-tbody')?.addEventListener('click', async (e) => {
-    // Toggle PIN visibility
-    const togglePin = e.target.closest('.toggle-pin-visibility');
-    if (togglePin) {
-      const tr = togglePin.closest('tr');
-      const pinSpan = tr?.querySelector('.pin-display');
-      if (pinSpan) {
-        const isHidden = pinSpan.textContent === '••••';
-        pinSpan.textContent = isHidden ? pinSpan.dataset.pin : '••••';
-        togglePin.querySelector('span').textContent = isHidden ? 'visibility_off' : 'visibility';
-      }
-      return;
-    }
-
     const editBtn = e.target.closest('.edit-member');
     const deleteBtn = e.target.closest('.delete-member');
 
     if (editBtn) {
-      const id = parseInt(editBtn.dataset.id, 10);
-      const member = currentMembers.find(m => m.id === id);
+      const id = normalizeId(editBtn.dataset.id);
+      const member = currentMembers.find(m => idsEqual(m.id, id));
       if (member) openMemberModal(member);
       return;
     }
 
     if (deleteBtn) {
-      const id = parseInt(deleteBtn.dataset.id, 10);
-      const member = currentMembers.find(m => m.id === id);
+      const id = normalizeId(deleteBtn.dataset.id);
+      const member = currentMembers.find(m => idsEqual(m.id, id));
       const confirmed = await showConfirm('Remove Staff Member', `Are you sure you want to remove ${member?.name || 'this member'}?`);
       if (confirmed) {
         await remove('teamMembers', id);
@@ -186,6 +174,11 @@ function bindTeamEvents() {
 }
 
 function openMemberModal(member = null) {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
+
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
@@ -202,12 +195,12 @@ function openMemberModal(member = null) {
         <div class="form-grid">
           <div class="form-group">
             <label class="form-label">Full Name *</label>
-            <input class="form-input" type="text" name="name" value="${member?.name || ''}" placeholder="e.g. Rahul Sharma" required />
+            <input class="form-input" type="text" name="name" value="${escapeHtml(member?.name || '')}" placeholder="e.g. Rahul Sharma" required />
           </div>
 
           <div class="form-group">
             <label class="form-label">Login Username *</label>
-            <input class="form-input" type="text" name="username" value="${member?.username || ''}" placeholder="e.g. rahul" required />
+            <input class="form-input" type="text" name="username" value="${escapeHtml(member?.username || '')}" placeholder="e.g. rahul" required />
           </div>
 
           <div class="form-group">
@@ -220,13 +213,13 @@ function openMemberModal(member = null) {
 
           <div class="form-group">
             <label class="form-label">Specialty / Department</label>
-            <input class="form-input" type="text" name="specialty" value="${member?.specialty || ''}" placeholder="e.g. Hardware & IoT, Academic Reports" />
+            <input class="form-input" type="text" name="specialty" value="${escapeHtml(member?.specialty || '')}" placeholder="e.g. Hardware & IoT, Academic Reports" />
           </div>
 
           <div class="form-group">
-            <label class="form-label">4-Digit Access PIN *</label>
-            <input class="form-input" type="password" name="pin" maxlength="6" inputmode="numeric" value="${member?.pin || '1234'}" placeholder="1234" required />
-            <div style="font-size:0.7rem; color:var(--text-tertiary); margin-top:3px;">Used for 1-tap fast tablet/mobile sign-in.</div>
+            <label class="form-label">${member ? 'Reset Access PIN (Optional)' : 'Security Access PIN (4-6 digits) *'}</label>
+            <input class="form-input" type="password" name="pin" minlength="4" maxlength="6" pattern="\\d{4,6}" inputmode="numeric" value="" placeholder="${member ? 'Leave blank to keep existing PIN' : 'Enter 4-6 digit PIN'}" ${member ? '' : 'required'} autocomplete="new-password" />
+            <div style="font-size:0.7rem; color:var(--text-tertiary); margin-top:3px;">Stored securely as a salted SHA-256 hash; never visible in plain text.</div>
           </div>
 
           <div class="form-group">
@@ -267,20 +260,38 @@ function openMemberModal(member = null) {
   document.getElementById('team-member-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const form = e.target;
+    const rawPin = form.pin.value.trim();
+
+    if (!member && !/^\d{4,6}$/.test(rawPin)) {
+      showToast('Please enter a 4 to 6 digit numeric PIN', 'error');
+      return;
+    }
+    if (member && rawPin && !/^\d{4,6}$/.test(rawPin)) {
+      showToast('PIN must be 4 to 6 numeric digits', 'error');
+      return;
+    }
 
     const data = {
       name: form.name.value.trim(),
       username: form.username.value.trim().toLowerCase(),
-      role: form.role.value,
+      role: form.role.value === 'admin' ? 'admin' : 'worker',
       specialty: form.specialty.value.trim(),
-      pin: form.pin.value.trim(),
-      avatarColor: form.avatarColor.value,
+      avatarColor: sanitizeCssColor(form.avatarColor.value),
       active: form.active.checked
     };
 
     try {
+      if (rawPin) {
+        data.pinHash = await hashPin(rawPin);
+        data.pin = null; // Remove legacy plaintext PIN when set/rotated
+      } else if (member) {
+        if (member.pinHash) data.pinHash = member.pinHash;
+        if (member.pin !== undefined) data.pin = member.pin;
+      }
+
       if (member) {
         data.id = member.id;
+        if (member.displayId !== undefined) data.displayId = member.displayId;
         data.createdAt = member.createdAt || new Date().toISOString();
         await update('teamMembers', data);
         showToast('Team member updated!', 'success');
@@ -296,4 +307,3 @@ function openMemberModal(member = null) {
     }
   });
 }
-

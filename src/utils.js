@@ -2,6 +2,78 @@
  * Utility functions
  */
 
+// Escape untrusted text for safe HTML body and quoted attribute interpolation
+export function escapeHtml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Validate external/user-supplied URLs to block javascript:, data:text/html, vbscript:, etc.
+export function sanitizeUrl(rawUrl, options = {}) {
+  const { allowDataImage = false, allowRelative = false } = options;
+  if (rawUrl === null || rawUrl === undefined) return '';
+  const cleaned = String(rawUrl).replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  if (!cleaned) return '';
+
+  if (allowDataImage && /^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(cleaned)) {
+    return cleaned;
+  }
+
+  if (allowRelative && /^(?:\.\/|\/(?!\/))[A-Za-z0-9._\-/?=&%#]+$/.test(cleaned)) {
+    return cleaned;
+  }
+
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+// Restrict CSS color strings to strict hex codes to block style attribute injection
+export function sanitizeCssColor(color, fallback = '#6366f1') {
+  if (!color) return fallback;
+  const trimmed = String(color).trim();
+  return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed) ? trimmed : fallback;
+}
+
+// Normalize ID across legacy integers (e.g. "14" -> 14) and collision-resistant string keys ("pm_...")
+export function normalizeId(rawId) {
+  if (rawId === null || rawId === undefined || rawId === '') return null;
+  const str = String(rawId).trim();
+  if (/^\d+$/.test(str)) {
+    const num = Number(str);
+    return Number.isSafeInteger(num) ? num : str;
+  }
+  return str;
+}
+
+// Type-tolerant ID comparison so integer 14 and string "14" or UUID strings match reliably
+export function idsEqual(a, b) {
+  if (a === null || a === undefined || b === null || b === undefined) return false;
+  return String(a).trim() === String(b).trim();
+}
+
+// Return clean sequential display number for UI badges/slips (falling back to id for legacy records)
+export function getDisplayId(record) {
+  if (!record || typeof record !== 'object') return record ?? '';
+  return record.displayId !== undefined && record.displayId !== null ? record.displayId : (record.id ?? '');
+}
+
+// Round currency/totals to 2 decimal places cleanly
+export function round2(val) {
+  return Math.round((Number(val) + Number.EPSILON) * 100) / 100;
+}
+
 // Format currency in INR
 export function formatCurrency(amount) {
   const num = parseFloat(amount) || 0;
@@ -246,12 +318,13 @@ export function showToast(message, type = 'success') {
     info: 'info',
     warning: 'warning',
   };
+  const safeType = icons[type] ? type : 'info';
 
   const toast = document.createElement('div');
-  toast.className = `toast ${type}`;
+  toast.className = `toast ${safeType}`;
   toast.innerHTML = `
-    <span class="material-icons-round">${icons[type] || 'info'}</span>
-    <span class="toast-message">${message}</span>
+    <span class="material-icons-round">${icons[safeType]}</span>
+    <span class="toast-message">${escapeHtml(message)}</span>
   `;
 
   container.appendChild(toast);
@@ -276,7 +349,7 @@ export function showUndoToast(message, onUndo, duration = 8000) {
 
   toast.innerHTML = `
     <span class="material-icons-round" style="color:var(--text-warning); font-size:20px;">delete_outline</span>
-    <span class="toast-message" style="flex:1; font-size:0.88rem; color:var(--text-primary);">${message}</span>
+    <span class="toast-message" style="flex:1; font-size:0.88rem; color:var(--text-primary);">${escapeHtml(message)}</span>
     <button class="btn-undo-action" style="background:var(--accent-purple); color:white; border:none; padding:4px 12px; border-radius:6px; font-weight:700; font-size:0.78rem; cursor:pointer; letter-spacing:0.5px;">
       UNDO
     </button>
@@ -303,10 +376,12 @@ export function showConfirm(title, message) {
   return new Promise((resolve) => {
     const overlay = document.getElementById('modal-overlay');
     const container = document.getElementById('modal-container');
+    const safeTitle = escapeHtml(title);
+    const safeMessage = escapeHtml(message).replace(/\n/g, '<br/>');
 
     container.innerHTML = `
       <div class="modal-header">
-        <h2>${title}</h2>
+        <h2>${safeTitle}</h2>
         <button class="modal-close" id="confirm-cancel-x">
           <span class="material-icons-round">close</span>
         </button>
@@ -314,8 +389,8 @@ export function showConfirm(title, message) {
       <div class="modal-body">
         <div class="confirm-content">
           <span class="material-icons-round">warning</span>
-          <h3>${title}</h3>
-          <p>${message}</p>
+          <h3>${safeTitle}</h3>
+          <p>${safeMessage}</p>
         </div>
       </div>
       <div class="modal-footer">

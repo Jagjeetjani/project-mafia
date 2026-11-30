@@ -7,8 +7,10 @@ import { getAll, add, update, remove, searchCatalog, getCatalog } from '../db.js
 import { calculateInvoice, generateDefaultInvoiceNo, numberToWords } from '../invoiceCalculator.js';
 import {
   formatCurrency, formatDate, formatDateForInput,
-  showToast, showConfirm, debounce
+  showToast, showConfirm, debounce, escapeHtml, sanitizeUrl,
+  normalizeId, idsEqual, getDisplayId
 } from '../utils.js';
+import { isAdmin } from '../auth.js';
 import { PAYMENT_QR_IMAGE } from '../assets/paymentQr.js';
 import { navigate } from '../main.js';
 
@@ -161,6 +163,7 @@ export function renderInvoices() {
 }
 
 export async function initInvoices() {
+  if (!isAdmin()) return;
   await loadInvoices();
   bindInvoiceEvents();
 }
@@ -236,43 +239,43 @@ function renderInvoiceTable() {
     const statusClass = meta.payment_status?.toLowerCase() === 'paid' ? 'completed' : 'pending';
 
     return `
-      <tr data-id="${inv.id}">
+      <tr data-id="${escapeHtml(inv.id)}">
         <td class="cell-name font-mono" style="color:var(--accent-primary-light); font-weight:700;">
-          ${meta.invoice_no}
+          ${escapeHtml(meta.invoice_no)}
           ${(inv.mappedComponentOrderId || meta.component_order_id) ? `
             <div style="margin-top:3px;">
-              <span class="status-badge badge-jump-material" data-order-id="${inv.mappedComponentOrderId || meta.component_order_id}" style="cursor:pointer; display:inline-flex; align-items:center; gap:2px; font-size:0.68rem; background:rgba(99,102,241,0.12); color:var(--accent-primary-light); border:1px solid rgba(99,102,241,0.25);" title="Click to view Component Order #${inv.mappedComponentOrderId || meta.component_order_id}">
-                <span class="material-icons-round" style="font-size:11px;">link</span> Order #${inv.mappedComponentOrderId || meta.component_order_id}
+              <span class="status-badge badge-jump-material" data-order-id="${escapeHtml(inv.mappedComponentOrderId || meta.component_order_id)}" style="cursor:pointer; display:inline-flex; align-items:center; gap:2px; font-size:0.68rem; background:rgba(99,102,241,0.12); color:var(--accent-primary-light); border:1px solid rgba(99,102,241,0.25);" title="Click to view Component Order #${escapeHtml(inv.mappedComponentOrderId || meta.component_order_id)}">
+                <span class="material-icons-round" style="font-size:11px;">link</span> Order #${escapeHtml(inv.mappedComponentOrderId || meta.component_order_id)}
               </span>
             </div>
           ` : ''}
         </td>
         <td class="cell-name">
-          <div>${meta.customer_name}</div>
-          ${meta.phone && meta.phone !== 'N/A' ? `<div style="font-size:0.75rem; color:var(--text-tertiary);">${meta.phone}</div>` : ''}
+          <div>${escapeHtml(meta.customer_name)}</div>
+          ${meta.phone && meta.phone !== 'N/A' ? `<div style="font-size:0.75rem; color:var(--text-tertiary);">${escapeHtml(meta.phone)}</div>` : ''}
         </td>
-        <td class="cell-secondary">${formatDate(meta.invoice_date)}</td>
-        <td><span class="status-badge" style="font-size:0.72rem; background:var(--bg-elevated);">${meta.order_type}</span></td>
+        <td class="cell-secondary">${escapeHtml(formatDate(meta.invoice_date))}</td>
+        <td><span class="status-badge" style="font-size:0.72rem; background:var(--bg-elevated);">${escapeHtml(meta.order_type)}</span></td>
         <td>${inv.items?.length || 0} items</td>
-        <td class="cell-money">${formatCurrency(internal.total_wholesale_cost)}</td>
-        <td class="cell-money font-bold" style="color:var(--text-primary);">${formatCurrency(customer.grand_total)}</td>
-        <td class="cell-money positive">${formatCurrency(internal.final_net_profit)}</td>
+        <td class="cell-money">${escapeHtml(formatCurrency(internal.total_wholesale_cost))}</td>
+        <td class="cell-money font-bold" style="color:var(--text-primary);">${escapeHtml(formatCurrency(customer.grand_total))}</td>
+        <td class="cell-money positive">${escapeHtml(formatCurrency(internal.final_net_profit))}</td>
         <td>
           <span class="margin-pill ${marginClass}">${marginPct > 0 ? '+' : ''}${marginPct.toFixed(1)}%</span>
         </td>
-        <td><span class="status-badge ${statusClass}">${meta.payment_status}</span></td>
+        <td><span class="status-badge ${statusClass}">${escapeHtml(meta.payment_status)}</span></td>
         <td>
           <div class="row-actions">
-            <button title="${(inv.mappedComponentOrderId || meta.component_order_id) ? 'Sync list to Component Order #' + (inv.mappedComponentOrderId || meta.component_order_id) : 'Add list to Component Order'}" class="btn-invoice-to-order" data-id="${inv.id}">
+            <button title="${(inv.mappedComponentOrderId || meta.component_order_id) ? 'Sync list to Component Order #' + escapeHtml(inv.mappedComponentOrderId || meta.component_order_id) : 'Add list to Component Order'}" class="btn-invoice-to-order" data-id="${escapeHtml(inv.id)}">
               <span class="material-icons-round" style="color:var(--accent-primary-light);">playlist_add</span>
             </button>
-            <button title="View / Print Tax Invoice" class="view-invoice" data-id="${inv.id}">
+            <button title="View / Print Tax Invoice" class="view-invoice" data-id="${escapeHtml(inv.id)}">
               <span class="material-icons-round">visibility</span>
             </button>
-            <button title="Edit Invoice" class="edit-invoice" data-id="${inv.id}">
+            <button title="Edit Invoice" class="edit-invoice" data-id="${escapeHtml(inv.id)}">
               <span class="material-icons-round">edit</span>
             </button>
-            <button title="Delete Invoice" class="delete delete-invoice" data-id="${inv.id}">
+            <button title="Delete Invoice" class="delete delete-invoice" data-id="${escapeHtml(inv.id)}">
               <span class="material-icons-round">delete</span>
             </button>
           </div>
@@ -314,8 +317,8 @@ function bindInvoiceEvents() {
     const toOrderBtn = e.target.closest('.btn-invoice-to-order');
 
     if (toOrderBtn) {
-      const id = parseInt(toOrderBtn.dataset.id, 10);
-      const invoice = invoices.find(i => i.id === id);
+      const id = normalizeId(toOrderBtn.dataset.id);
+      const invoice = invoices.find(i => idsEqual(i.id, id));
       if (invoice) {
         await createComponentOrderFromInvoice(invoice);
       }
@@ -324,32 +327,32 @@ function bindInvoiceEvents() {
 
     const matBadge = e.target.closest('.badge-jump-material');
     if (matBadge) {
-      const orderId = parseInt(matBadge.dataset.orderId, 10);
+      const orderId = normalizeId(matBadge.dataset.orderId);
       await navigate('materials');
       showToast(`Viewing Component Order #${orderId}`, 'info');
       return;
     }
 
     if (viewBtn) {
-      const id = parseInt(viewBtn.dataset.id, 10);
-      const invoice = invoices.find(i => i.id === id);
+      const id = normalizeId(viewBtn.dataset.id);
+      const invoice = invoices.find(i => idsEqual(i.id, id));
       if (invoice) showInvoicePreview(invoice, 'invoice');
     }
 
     if (editBtn) {
-      const id = parseInt(editBtn.dataset.id, 10);
-      const invoice = invoices.find(i => i.id === id);
+      const id = normalizeId(editBtn.dataset.id);
+      const invoice = invoices.find(i => idsEqual(i.id, id));
       if (invoice) openInvoiceStudioModal(invoice);
     }
 
     if (deleteBtn) {
-      const id = parseInt(deleteBtn.dataset.id, 10);
+      const id = normalizeId(deleteBtn.dataset.id);
       const confirmed = await showConfirm('Delete Invoice', 'Are you sure you want to delete this invoice?');
       if (confirmed) {
-        const invToDelete = invoices.find(i => i.id === id);
+        const invToDelete = invoices.find(i => idsEqual(i.id, id));
         const mappedId = invToDelete?.mappedComponentOrderId || invToDelete?.metadata?.component_order_id;
         if (mappedId) {
-          const matOrder = (await getAll('materialOrders')).find(m => m.id === mappedId);
+          const matOrder = (await getAll('materialOrders')).find(m => idsEqual(m.id, mappedId));
           if (matOrder) {
             await update('materialOrders', {
               ...matOrder,
@@ -436,11 +439,12 @@ export async function createComponentOrderFromInvoice(invoice) {
 
   if (mappedOrderId) {
     const materialOrders = await getAll('materialOrders');
-    const existingOrder = materialOrders.find(m => m.id === mappedOrderId);
+    const existingOrder = materialOrders.find(m => idsEqual(m.id, mappedOrderId));
     if (existingOrder) {
+      const ordDisp = getDisplayId(existingOrder);
       const confirmed = await showConfirm(
         'Update Linked Component Order',
-        `Invoice ${invoice.metadata?.invoice_no || ''} is linked to Component Order #${mappedOrderId}.\n\nDo you want to sync Component Order #${mappedOrderId} with these ${items.length} items (${totalQty} units, ₹${custTotal})?`
+        `Invoice ${invoice.metadata?.invoice_no || ''} is linked to Component Order #${ordDisp}.\n\nDo you want to sync Component Order #${ordDisp} with these ${items.length} items (${totalQty} units, ₹${custTotal})?`
       );
       if (!confirmed) return mappedOrderId;
 
@@ -511,6 +515,10 @@ export async function createComponentOrderFromInvoice(invoice) {
  * Open the Comprehensive Invoice Studio Modal (Matching C:\INVOICE)
  */
 export async function openInvoiceStudioModal(existingInvoice = null, preselectedOrder = null) {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
@@ -533,7 +541,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   if (existingInvoice && existingInvoice.items) {
     currentItems = JSON.parse(JSON.stringify(existingInvoice.items));
   } else if (currentMappedComponentOrderId) {
-    const preOrder = materialOrders.find(m => m.id === currentMappedComponentOrderId);
+    const preOrder = materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId));
     if (preOrder) {
       currentItems = parseComponentsFromText(preOrder.materialItem, catalog);
     }
@@ -547,13 +555,13 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     deliveryThreshold: existingInvoice?.delivery?.deliveryThreshold ?? 700
   };
 
-  const preOrderObj = currentMappedComponentOrderId ? materialOrders.find(m => m.id === currentMappedComponentOrderId) : null;
+  const preOrderObj = currentMappedComponentOrderId ? materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId)) : null;
 
   let currentMeta = {
     customer_name: existingInvoice?.metadata?.customer_name || existingInvoice?.customerName || preOrderObj?.customerName || "",
     phone: existingInvoice?.metadata?.phone || existingInvoice?.customerPhone || preOrderObj?.contactNo || "",
     delivery_address: existingInvoice?.metadata?.delivery_address || existingInvoice?.customerAddress || "",
-    order_notes: existingInvoice?.metadata?.order_notes || existingInvoice?.notes || (currentMappedComponentOrderId ? `Component Order #${currentMappedComponentOrderId}` : ""),
+    order_notes: existingInvoice?.metadata?.order_notes || existingInvoice?.notes || (currentMappedComponentOrderId ? `Component Order #${preOrderObj ? getDisplayId(preOrderObj) : currentMappedComponentOrderId}` : ""),
     invoice_no: existingInvoice?.metadata?.invoice_no || existingInvoice?.invoiceNumber || generateDefaultInvoiceNo(),
     invoice_date: existingInvoice?.metadata?.invoice_date || existingInvoice?.date || (preOrderObj?.orderDate || new Date().toISOString().split('T')[0]),
     order_type: existingInvoice?.metadata?.order_type || existingInvoice?.orderType || preOrderObj?.orderType || "Component Order",
@@ -590,7 +598,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
             <span>Map to Component Order</span>
           </label>
           <span id="mapping-badge-status" class="status-badge ${currentMappedComponentOrderId ? 'completed' : 'pending'}" style="font-size:0.72rem;">
-            ${currentMappedComponentOrderId ? `✓ Mapped to Order #${currentMappedComponentOrderId}` : 'No Component Order Linked'}
+            ${currentMappedComponentOrderId ? `✓ Mapped to Order #${escapeHtml(currentMappedComponentOrderId)}` : 'No Component Order Linked'}
           </span>
         </div>
 
@@ -598,10 +606,10 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
           <select class="form-select" id="inv-map-component-order" style="font-size:0.85rem;">
             <option value="">— Select a Component Order to Map & Auto-Fill —</option>
             ${materialOrders.map(m => {
-              const isSelected = currentMappedComponentOrderId === m.id;
+              const isSelected = idsEqual(currentMappedComponentOrderId, m.id);
               const cleanItem = (m.materialItem || 'Components').replace(/[\r\n]+/g, ' ').substring(0, 42);
-              return `<option value="${m.id}" ${isSelected ? 'selected' : ''}>
-                #${m.id} • ${m.customerName || 'Customer'} — ${cleanItem} (${formatCurrency(m.totalPrice || 0)})
+              return `<option value="${escapeHtml(m.id)}" ${isSelected ? 'selected' : ''}>
+                #${escapeHtml(getDisplayId(m))} • ${escapeHtml(m.customerName || 'Customer')} — ${escapeHtml(cleanItem)} (${escapeHtml(formatCurrency(m.totalPrice || 0))})
               </option>`;
             }).join('')}
           </select>
@@ -626,7 +634,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
           <select class="form-select" id="inv-import-project-order" style="font-size:0.82rem;">
             <option value="">— Select Project Order to auto-fill —</option>
             ${projectOrders.map(p => `
-              <option value="${p.id}">${p.name} — ${p.projectName} (${formatCurrency(p.payment)})</option>
+              <option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} — ${escapeHtml(p.projectName)} (${escapeHtml(formatCurrency(p.payment))})</option>
             `).join('')}
           </select>
         </div>
@@ -635,7 +643,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         <div style="margin-top:12px; padding-top:10px; border-top:1px solid rgba(99,102,241,0.18); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">
           <button type="button" class="btn-secondary btn-sm" id="btn-modal-push-to-order" style="display:inline-flex; align-items:center; gap:5px; padding:6px 12px; font-size:0.8rem; border-color:rgba(99,102,241,0.3); color:var(--accent-primary-light);" title="Immediately create or update a Component Order from this invoice list">
             <span class="material-icons-round" style="font-size:16px;">playlist_add</span>
-            <span id="btn-modal-push-to-order-text">${currentMappedComponentOrderId ? 'Sync List to Order #' + currentMappedComponentOrderId : 'Push List to Component Order'}</span>
+            <span id="btn-modal-push-to-order-text">${currentMappedComponentOrderId ? 'Sync List to Order #' + escapeHtml(currentMappedComponentOrderId) : 'Push List to Component Order'}</span>
           </button>
 
           <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.8rem; cursor:pointer; color:var(--text-secondary);">
@@ -649,7 +657,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
       <div class="form-grid">
         <div class="form-group">
           <label class="form-label">Customer Name *</label>
-          <input class="form-input" type="text" id="inv-customer-name" value="${currentMeta.customer_name}" required placeholder="Customer name" />
+          <input class="form-input" type="text" id="inv-customer-name" value="${escapeHtml(currentMeta.customer_name)}" required placeholder="Customer name" />
         </div>
         <div class="form-group">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
@@ -658,15 +666,15 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
               🎲 Randomize
             </button>
           </div>
-          <input class="form-input font-mono font-bold" type="text" id="inv-invoice-no" value="${currentMeta.invoice_no}" required />
+          <input class="form-input font-mono font-bold" type="text" id="inv-invoice-no" value="${escapeHtml(currentMeta.invoice_no)}" required />
         </div>
         <div class="form-group">
           <label class="form-label">Phone Number</label>
-          <input class="form-input" type="text" id="inv-phone" value="${currentMeta.phone}" placeholder="10-digit phone" />
+          <input class="form-input" type="text" id="inv-phone" value="${escapeHtml(currentMeta.phone)}" placeholder="10-digit phone" />
         </div>
         <div class="form-group">
           <label class="form-label">Invoice Date</label>
-          <input class="form-input" type="date" id="inv-date" value="${formatDateForInput(currentMeta.invoice_date)}" />
+          <input class="form-input" type="date" id="inv-date" value="${escapeHtml(formatDateForInput(currentMeta.invoice_date))}" />
         </div>
         <div class="form-group">
           <label class="form-label">Order Type</label>
@@ -689,7 +697,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         </div>
         <div class="form-group full-width">
           <label class="form-label">Delivery Address</label>
-          <input class="form-input" type="text" id="inv-address" value="${currentMeta.delivery_address}" placeholder="Shipping address or Pickup location" />
+          <input class="form-input" type="text" id="inv-address" value="${escapeHtml(currentMeta.delivery_address)}" placeholder="Shipping address or Pickup location" />
         </div>
       </div>
 
@@ -745,7 +753,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         <div style="display:flex; gap:8px; margin-bottom:12px; position:relative;">
           <select id="inv-catalog-category" class="form-select" style="max-width:180px;">
             <option value="">All Categories</option>
-            ${categories.map(cat => `<option value="${cat}">${cat}</option>`).join('')}
+            ${categories.map(cat => `<option value="${escapeHtml(cat)}">${escapeHtml(cat)}</option>`).join('')}
           </select>
           <div style="flex:1; position:relative;">
             <input type="text" id="inv-catalog-search-input" class="form-input" placeholder="Search 518 catalog components by name..." autocomplete="off" />
@@ -786,7 +794,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
             <span id="sum-subtotal" class="font-mono">₹0.00</span>
           </div>
           <div class="invoice-summary-row">
-            <span>Total GST (18%):</span>
+            <span>Total GST:</span>
             <span id="sum-gst" class="font-mono">₹0.00</span>
           </div>
           <div class="invoice-summary-row">
@@ -839,7 +847,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
       <!-- Notes -->
       <div class="form-group full-width">
         <label class="form-label">Order Notes / Terms</label>
-        <textarea class="form-textarea" id="inv-notes" placeholder="Special requirements, pickup timing, component details...">${currentMeta.order_notes}</textarea>
+        <textarea class="form-textarea" id="inv-notes" placeholder="Special requirements, pickup timing, component details...">${escapeHtml(currentMeta.order_notes)}</textarea>
       </div>
 
     </div>
@@ -871,13 +879,32 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   // Helper to re-render items and recalculate
   let calculatedData = null;
 
-  function recalculateAndRender() {
+  function syncRowCalculatedCells() {
+    const rows = itemsContainer.querySelectorAll('.invoice-item-calc-row');
+    calculatedData.items.forEach((item, idx) => {
+      const row = rows[idx];
+      if (!row) return;
+      const postTaxEl = row.querySelector('.item-post-tax');
+      const lineTotalEl = row.querySelector('.item-line-total');
+      const marginEl = row.querySelector('.item-margin-pill');
+      if (postTaxEl) postTaxEl.textContent = `₹${item.unit_price_incl_gst.toFixed(2)}`;
+      if (lineTotalEl) lineTotalEl.textContent = `₹${item.line_total.toFixed(2)}`;
+      if (marginEl) {
+        marginEl.textContent = `${item.net_margin_pct > 0 ? '+' : ''}${item.net_margin_pct.toFixed(0)}%`;
+        marginEl.className = `margin-pill item-margin-pill ${item.net_margin_pct >= 24 ? 'high' : item.net_margin_pct >= 15 ? 'mid' : 'low'}`;
+      }
+    });
+  }
+
+  function recalculateAndRender({ rebuildRows = true } = {}) {
     // Read delivery inputs
     currentDelivery.deliveryService = document.getElementById('inv-delivery-service').value;
     currentDelivery.paidDeliveryFee = parseFloat(document.getElementById('inv-paid-delivery').value) || 0;
     currentDelivery.packagingMisc = parseFloat(document.getElementById('inv-packaging-misc').value) || 0;
-    currentDelivery.customerDeliveryFeeAmount = parseFloat(document.getElementById('inv-customer-delivery-fee').value) || 0;
-    currentDelivery.deliveryThreshold = parseFloat(document.getElementById('inv-delivery-threshold').value) || 700;
+    const rawCustFee = parseFloat(document.getElementById('inv-customer-delivery-fee').value);
+    currentDelivery.customerDeliveryFeeAmount = Number.isNaN(rawCustFee) ? 0 : rawCustFee;
+    const rawThreshold = parseFloat(document.getElementById('inv-delivery-threshold').value);
+    currentDelivery.deliveryThreshold = Number.isNaN(rawThreshold) ? 700 : rawThreshold;
 
     // Read metadata
     currentMeta.customer_name = document.getElementById('inv-customer-name').value.trim();
@@ -893,8 +920,12 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
 
     itemsCountEl.textContent = currentItems.length;
 
-    // Render items rows
-    if (currentItems.length === 0) {
+    const existingRows = itemsContainer.querySelectorAll('.invoice-item-calc-row');
+    const canPatchInPlace = !rebuildRows && existingRows.length === calculatedData.items.length;
+
+    if (canPatchInPlace) {
+      syncRowCalculatedCells();
+    } else if (currentItems.length === 0) {
       itemsContainer.innerHTML = `
         <div style="text-align:center; padding:24px; color:var(--text-tertiary); font-size:0.85rem;">
           No items added yet. Search components from the 518 catalog above or import from an existing order.
@@ -906,10 +937,17 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         el.style.display = showInternal ? 'block' : 'none';
       });
 
-      itemsContainer.innerHTML = calculatedData.items.map((item, idx) => `
+      const stdRates = [0, 0.05, 0.12, 0.18, 0.28];
+      itemsContainer.innerHTML = calculatedData.items.map((item, idx) => {
+        const rate = item.gst_rate ?? 0.18;
+        const rateChoices = stdRates.some(r => Math.abs(r - rate) < 0.0001)
+          ? stdRates
+          : [...stdRates, rate].sort((a, b) => a - b);
+
+        return `
         <div class="invoice-item-calc-row" style="grid-template-columns: 2.2fr 0.8fr 1fr 1fr 1fr 1fr ${showInternal ? '1fr 1fr' : ''} auto;">
           <div>
-            <input type="text" class="form-input item-input-name" data-idx="${idx}" value="${item.name}" style="padding:4px 8px; font-size:0.82rem;" />
+            <input type="text" class="form-input item-input-name" data-idx="${idx}" value="${escapeHtml(item.name)}" style="padding:4px 8px; font-size:0.82rem;" />
           </div>
           <div style="display:flex; align-items:center; justify-content:center; gap:2px;">
             <button type="button" class="btn-xs btn-secondary btn-qty-dec" data-idx="${idx}" style="padding:2px 5px;">−</button>
@@ -919,13 +957,15 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
           <div>
             <input type="number" class="form-input item-input-pretax" data-idx="${idx}" value="${item.unit_price_excl_tax}" style="padding:4px 8px; font-size:0.82rem; text-align:right;" />
           </div>
-          <div style="text-align:center; font-size:0.82rem; color:var(--text-tertiary);">
-            18%
+          <div style="text-align:center;">
+            <select class="form-input item-input-gst" data-idx="${idx}" style="padding:3px 4px; font-size:0.78rem; text-align:center;">
+              ${rateChoices.map(r => `<option value="${r}" ${Math.abs(r - rate) < 0.0001 ? 'selected' : ''}>${parseFloat((r * 100).toFixed(2))}%</option>`).join('')}
+            </select>
           </div>
-          <div style="text-align:right; font-size:0.85rem; font-weight:600; color:var(--text-secondary);">
+          <div class="item-post-tax" style="text-align:right; font-size:0.85rem; font-weight:600; color:var(--text-secondary);">
             ₹${item.unit_price_incl_gst.toFixed(2)}
           </div>
-          <div style="text-align:right; font-size:0.85rem; font-weight:700; color:var(--text-primary);">
+          <div class="item-line-total" style="text-align:right; font-size:0.85rem; font-weight:700; color:var(--text-primary);">
             ₹${item.line_total.toFixed(2)}
           </div>
           ${showInternal ? `
@@ -933,7 +973,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
               <input type="number" step="0.01" class="form-input item-input-wholesale" data-idx="${idx}" value="${item.wholesale_unit_cost}" style="padding:4px 6px; font-size:0.8rem; text-align:right; color:#d97706;" />
             </div>
             <div style="text-align:center; font-size:0.8rem;">
-              <span class="margin-pill ${item.net_margin_pct >= 24 ? 'high' : item.net_margin_pct >= 15 ? 'mid' : 'low'}">
+              <span class="margin-pill item-margin-pill ${item.net_margin_pct >= 24 ? 'high' : item.net_margin_pct >= 15 ? 'mid' : 'low'}">
                 ${item.net_margin_pct > 0 ? '+' : ''}${item.net_margin_pct.toFixed(0)}%
               </span>
             </div>
@@ -944,7 +984,8 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
             </button>
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
     }
 
     // Update Customer Summary
@@ -1003,24 +1044,25 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
       return;
     }
 
-    const orderId = parseInt(val, 10);
-    const mat = materialOrders.find(m => m.id === orderId);
+    const orderId = normalizeId(val);
+    const mat = materialOrders.find(m => idsEqual(m.id, orderId));
     if (mat) {
-      currentMappedComponentOrderId = orderId;
+      const dispId = getDisplayId(mat);
+      currentMappedComponentOrderId = mat.id;
       if (unlinkBtn) unlinkBtn.style.display = 'flex';
       if (mapBadge) {
         mapBadge.className = 'status-badge completed';
-        mapBadge.textContent = `✓ Mapped to Order #${orderId}`;
+        mapBadge.textContent = `✓ Mapped to Order #${dispId}`;
       }
 
       document.getElementById('inv-customer-name').value = mat.customerName || '';
       document.getElementById('inv-phone').value = mat.contactNo || '';
       document.getElementById('inv-order-type').value = mat.orderType || 'Component Order';
-      document.getElementById('inv-notes').value = `Component Order #${orderId}`;
+      document.getElementById('inv-notes').value = `Component Order #${dispId}`;
 
       currentItems = parseComponentsFromText(mat.materialItem, catalog);
       recalculateAndRender();
-      showToast(`Mapped to Component Order #${orderId} (${mat.customerName})!`, 'success');
+      showToast(`Mapped to Component Order #${dispId} (${mat.customerName})!`, 'success');
     }
   });
 
@@ -1061,7 +1103,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     const isPaid = (document.getElementById('inv-payment-status')?.value || '').toLowerCase() === 'paid';
 
     if (currentMappedComponentOrderId) {
-      const existingOrder = materialOrders.find(m => m.id === currentMappedComponentOrderId);
+      const existingOrder = materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId));
       if (existingOrder) {
         await update('materialOrders', {
           ...existingOrder,
@@ -1127,8 +1169,8 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   projectSelect?.addEventListener('change', () => {
     const val = projectSelect.value;
     if (!val) return;
-    const id = parseInt(val, 10);
-    const proj = projectOrders.find(p => p.id === id);
+    const id = normalizeId(val);
+    const proj = projectOrders.find(p => idsEqual(p.id, id));
     if (proj) {
       currentMappedComponentOrderId = null;
       if (mapSelect) mapSelect.value = '';
@@ -1186,10 +1228,10 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     }
 
     searchDropdown.innerHTML = matches.map(m => `
-      <div class="bom-catalog-item" data-name="${m.name}" data-cost="${m.wholesale_unit_cost || 0}">
+      <div class="bom-catalog-item" data-name="${escapeHtml(m.name)}" data-cost="${escapeHtml(m.wholesale_unit_cost || 0)}">
         <div>
-          <strong style="color:var(--text-primary); display:block;">${m.name}</strong>
-          <span style="font-size:0.75rem; color:var(--text-tertiary);">${m.category}</span>
+          <strong style="color:var(--text-primary); display:block;">${escapeHtml(m.name)}</strong>
+          <span style="font-size:0.75rem; color:var(--text-tertiary);">${escapeHtml(m.category)}</span>
         </div>
         <div style="text-align:right;">
           <div style="font-size:0.8rem; font-weight:700; color:#d97706;">Wholesale: ₹${(m.wholesale_unit_cost || 0).toFixed(2)}</div>
@@ -1290,23 +1332,36 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     if (nameInput) {
       const idx = parseInt(nameInput.dataset.idx, 10);
       if (currentItems[idx]) currentItems[idx].name = nameInput.value;
+      recalculateAndRender({ rebuildRows: false });
     }
     if (pretaxInput) {
       const idx = parseInt(pretaxInput.dataset.idx, 10);
       if (currentItems[idx]) currentItems[idx].unit_price_excl_tax = parseFloat(pretaxInput.value) || 0;
-      recalculateAndRender();
+      recalculateAndRender({ rebuildRows: false });
     }
     if (wholesaleInput) {
       const idx = parseInt(wholesaleInput.dataset.idx, 10);
       if (currentItems[idx]) currentItems[idx].wholesale_unit_cost = parseFloat(wholesaleInput.value) || 0;
-      recalculateAndRender();
+      recalculateAndRender({ rebuildRows: false });
+    }
+  });
+
+  itemsContainer.addEventListener('change', (e) => {
+    const gstSelect = e.target.closest('.item-input-gst');
+    if (gstSelect) {
+      const idx = parseInt(gstSelect.dataset.idx, 10);
+      if (currentItems[idx]) {
+        const parsedRate = parseFloat(gstSelect.value);
+        currentItems[idx].gst_rate = !Number.isNaN(parsedRate) ? parsedRate : 0.18;
+      }
+      recalculateAndRender({ rebuildRows: false });
     }
   });
 
   // Delivery inputs change listeners
   ['inv-delivery-service', 'inv-paid-delivery', 'inv-packaging-misc', 'inv-customer-delivery-fee', 'inv-delivery-threshold']
     .forEach(id => {
-      document.getElementById(id)?.addEventListener('input', recalculateAndRender);
+      document.getElementById(id)?.addEventListener('input', () => recalculateAndRender({ rebuildRows: false }));
     });
 
   // Initial calculation
@@ -1356,12 +1411,13 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
       let savedInvoiceId;
       if (isEdit) {
         invoiceRecord.id = existingInvoice.id;
+        if (existingInvoice.displayId !== undefined) invoiceRecord.displayId = existingInvoice.displayId;
         savedInvoiceId = existingInvoice.id;
         await update('invoices', invoiceRecord);
         showToast('Invoice updated successfully', 'success');
       } else {
         savedInvoiceId = await add('invoices', invoiceRecord);
-        if (typeof savedInvoiceId !== 'number') {
+        if (savedInvoiceId === undefined || savedInvoiceId === null) {
           savedInvoiceId = invoiceRecord.id;
         }
         showToast('Invoice created successfully', 'success');
@@ -1380,8 +1436,8 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
       const netProfit = parseFloat(invoiceRecord.internal?.final_net_profit || 0);
       const isPaid = (invoiceRecord.metadata?.payment_status || '').toLowerCase() === 'paid';
 
-      if (previousMappedOrderId && previousMappedOrderId !== currentMappedComponentOrderId) {
-        const prevOrder = materialOrders.find(m => m.id === previousMappedOrderId);
+      if (previousMappedOrderId && !idsEqual(previousMappedOrderId, currentMappedComponentOrderId)) {
+        const prevOrder = materialOrders.find(m => idsEqual(m.id, previousMappedOrderId));
         if (prevOrder) {
           await update('materialOrders', {
             ...prevOrder,
@@ -1392,7 +1448,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
       }
 
       if (currentMappedComponentOrderId) {
-        const newOrder = materialOrders.find(m => m.id === currentMappedComponentOrderId);
+        const newOrder = materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId));
         if (newOrder) {
           const updatedOrder = {
             ...newOrder,
@@ -1498,6 +1554,7 @@ function renderCustomerTaxInvoice(container, invoice) {
   const cust = invoice.customer || {};
   const items = invoice.items || [];
   const words = numberToWords(cust.grand_total || 0);
+  const safeQrSrc = sanitizeUrl(PAYMENT_QR_IMAGE, { allowDataImage: true, allowRelative: true });
 
   container.innerHTML = `
     <div class="invoice-preview-card" id="printable-customer-invoice">
@@ -1519,8 +1576,8 @@ function renderCustomerTaxInvoice(container, invoice) {
           <div style="display:inline-block; background:#1e3a5f; color:white; font-size:11px; font-weight:700; padding:4px 10px; border-radius:4px; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:6px;">
             TAX INVOICE / BILL OF SUPPLY
           </div>
-          <div style="font-family:monospace; font-weight:800; font-size:15px; color:#1e3a5f;">${meta.invoice_no || 'INV-001'}</div>
-          <div style="font-size:12px; color:#64748b; margin-top:2px;">Date: ${formatDate(meta.invoice_date)}</div>
+          <div style="font-family:monospace; font-weight:800; font-size:15px; color:#1e3a5f;">${escapeHtml(meta.invoice_no || 'INV-001')}</div>
+          <div style="font-size:12px; color:#64748b; margin-top:2px;">Date: ${escapeHtml(formatDate(meta.invoice_date))}</div>
         </div>
       </div>
 
@@ -1528,19 +1585,19 @@ function renderCustomerTaxInvoice(container, invoice) {
       <div style="display:grid; grid-template-columns:1.5fr 1fr; gap:24px; margin-bottom:24px; font-size:12px; line-height:1.5;">
         <div style="background:#f8fafc; padding:14px; border-radius:6px; border:1px solid #e2e8f0;">
           <div style="font-size:10px; text-transform:uppercase; font-weight:700; color:#64748b; margin-bottom:6px;">BILLED TO</div>
-          <div style="font-size:15px; font-weight:800; color:#0f172a; margin-bottom:2px;">${meta.customer_name || 'Valued Customer'}</div>
-          ${meta.phone && meta.phone !== 'N/A' ? `<div style="color:#334155;"><strong>Phone:</strong> +91 ${meta.phone}</div>` : ''}
-          ${meta.delivery_address && meta.delivery_address !== 'N/A' ? `<div style="color:#334155; margin-top:2px;"><strong>Address:</strong> ${meta.delivery_address}</div>` : ''}
-          ${meta.order_notes ? `<div style="color:#64748b; font-style:italic; margin-top:4px;"><strong>Note:</strong> ${meta.order_notes}</div>` : ''}
+          <div style="font-size:15px; font-weight:800; color:#0f172a; margin-bottom:2px;">${escapeHtml(meta.customer_name || 'Valued Customer')}</div>
+          ${meta.phone && meta.phone !== 'N/A' ? `<div style="color:#334155;"><strong>Phone:</strong> +91 ${escapeHtml(meta.phone)}</div>` : ''}
+          ${meta.delivery_address && meta.delivery_address !== 'N/A' ? `<div style="color:#334155; margin-top:2px;"><strong>Address:</strong> ${escapeHtml(meta.delivery_address)}</div>` : ''}
+          ${meta.order_notes ? `<div style="color:#64748b; font-style:italic; margin-top:4px;"><strong>Note:</strong> ${escapeHtml(meta.order_notes)}</div>` : ''}
         </div>
         <div style="background:#f8fafc; padding:14px; border-radius:6px; border:1px solid #e2e8f0; font-size:12px;">
           <div style="font-size:10px; text-transform:uppercase; font-weight:700; color:#64748b; margin-bottom:6px;">ORDER METADATA</div>
-          <div><strong>Order Type:</strong> ${meta.order_type || 'Component Order'}</div>
+          <div><strong>Order Type:</strong> ${escapeHtml(meta.order_type || 'Component Order')}</div>
           ${(meta.component_order_id || invoice.mappedComponentOrderId) ? `
-            <div style="margin-top:2px;"><strong>Component Order Ref:</strong> #${meta.component_order_id || invoice.mappedComponentOrderId}</div>
+            <div style="margin-top:2px;"><strong>Component Order Ref:</strong> #${escapeHtml(meta.component_order_id || invoice.mappedComponentOrderId)}</div>
           ` : ''}
-          <div style="margin-top:2px;"><strong>Payment Status:</strong> <span style="font-weight:700; color:${meta.payment_status === 'Paid' ? '#10b981' : '#f59e0b'};">${meta.payment_status || 'Pending'}</span></div>
-          <div style="margin-top:2px;"><strong>Delivery Mode:</strong> ${invoice.delivery?.deliveryService || 'Direct Handover'}</div>
+          <div style="margin-top:2px;"><strong>Payment Status:</strong> <span style="font-weight:700; color:${meta.payment_status === 'Paid' ? '#10b981' : '#f59e0b'};">${escapeHtml(meta.payment_status || 'Pending')}</span></div>
+          <div style="margin-top:2px;"><strong>Delivery Mode:</strong> ${escapeHtml(invoice.delivery?.deliveryService || 'Direct Handover')}</div>
           <div style="margin-top:2px;"><strong>Place of Supply:</strong> Punjab, India</div>
         </div>
       </div>
@@ -1562,10 +1619,10 @@ function renderCustomerTaxInvoice(container, invoice) {
           ${items.map((item, idx) => `
             <tr style="border-bottom:1px solid #e2e8f0; background:${idx % 2 === 0 ? '#fff' : '#f8fafc'};">
               <td style="padding:8px 6px; text-align:center; color:#64748b;">${idx + 1}</td>
-              <td style="padding:8px 10px; font-weight:600; color:#0f172a;">${item.name}</td>
-              <td style="padding:8px 6px; text-align:center; font-weight:700;">${item.quantity}</td>
-              <td style="padding:8px 8px; text-align:right; font-family:monospace;">₹${item.unit_price_excl_tax}</td>
-              <td style="padding:8px 6px; text-align:center; color:#64748b;">18%</td>
+              <td style="padding:8px 10px; font-weight:600; color:#0f172a;">${escapeHtml(item.name)}</td>
+              <td style="padding:8px 6px; text-align:center; font-weight:700;">${escapeHtml(item.quantity)}</td>
+              <td style="padding:8px 8px; text-align:right; font-family:monospace;">₹${escapeHtml(item.unit_price_excl_tax)}</td>
+              <td style="padding:8px 6px; text-align:center; color:#64748b;">${parseFloat(((item.gst_rate ?? 0.18) * 100).toFixed(2))}%</td>
               <td style="padding:8px 8px; text-align:right; font-family:monospace; color:#334155;">₹${item.unit_price_incl_gst.toFixed(2)}</td>
               <td style="padding:8px 10px; text-align:right; font-family:monospace; font-weight:700; color:#0f172a;">₹${item.line_total.toFixed(2)}</td>
             </tr>
@@ -1577,12 +1634,12 @@ function renderCustomerTaxInvoice(container, invoice) {
       <div style="display:grid; grid-template-columns:1.3fr 1fr; gap:20px; margin-bottom:24px;">
         <div style="font-size:11px; color:#475569;">
           <div style="font-weight:700; color:#0f172a; margin-bottom:4px;">Amount in Words:</div>
-          <div style="font-style:italic; font-size:12px; font-weight:600; color:#1e3a5f; margin-bottom:14px;">${words}</div>
+          <div style="font-style:italic; font-size:12px; font-weight:600; color:#1e3a5f; margin-bottom:14px;">${escapeHtml(words)}</div>
 
           <div style="border-top:1px dashed #cbd5e1; padding-top:10px;">
             <div style="font-weight:700; color:#0f172a; margin-bottom:6px; font-size:11px; text-transform:uppercase; letter-spacing:0.5px;">Scan to Pay:</div>
             <div style="display:inline-block; padding:6px; background:#fff; border:1px solid #cbd5e1; border-radius:8px; box-shadow:0 1px 3px rgba(0,0,0,0.05);">
-              <img src="${PAYMENT_QR_IMAGE}" alt="UPI Payment QR Code" style="width:125px; height:auto; display:block; border-radius:4px;" />
+              ${safeQrSrc ? `<img src="${escapeHtml(safeQrSrc)}" alt="UPI Payment QR Code" style="width:125px; height:auto; display:block; border-radius:4px;" />` : ''}
             </div>
           </div>
         </div>
@@ -1593,7 +1650,7 @@ function renderCustomerTaxInvoice(container, invoice) {
             <span style="font-family:monospace; font-weight:600;">₹${(cust.subtotal || 0).toFixed(2)}</span>
           </div>
           <div style="display:flex; justify-content:space-between; padding:4px 0;">
-            <span style="color:#64748b;">Total GST (18%):</span>
+            <span style="color:#64748b;">Total GST:</span>
             <span style="font-family:monospace; font-weight:600;">₹${(cust.total_gst || 0).toFixed(2)}</span>
           </div>
           <div style="display:flex; justify-content:space-between; padding:4px 0;">
@@ -1655,9 +1712,9 @@ function renderInternalProfitReport(container, invoice) {
           </div>
         </div>
         <div style="text-align:right; font-size:12px; color:#92400e;">
-          <div><strong>Invoice Ref:</strong> ${meta.invoice_no || 'N/A'}</div>
-          <div><strong>Customer:</strong> ${meta.customer_name || 'N/A'}</div>
-          <div><strong>Date:</strong> ${formatDate(meta.invoice_date)}</div>
+          <div><strong>Invoice Ref:</strong> ${escapeHtml(meta.invoice_no || 'N/A')}</div>
+          <div><strong>Customer:</strong> ${escapeHtml(meta.customer_name || 'N/A')}</div>
+          <div><strong>Date:</strong> ${escapeHtml(formatDate(meta.invoice_date))}</div>
         </div>
       </div>
 
@@ -1707,8 +1764,8 @@ function renderInternalProfitReport(container, invoice) {
           ${items.map((item, idx) => `
             <tr style="border-bottom:1px solid #fef3c7; background:${idx % 2 === 0 ? '#fff' : '#fffdf5'};">
               <td style="padding:6px; text-align:center; color:#92400e;">${idx + 1}</td>
-              <td style="padding:6px; font-weight:600;">${item.name}</td>
-              <td style="padding:6px; text-align:center; font-weight:bold;">${item.quantity}</td>
+              <td style="padding:6px; font-weight:600;">${escapeHtml(item.name)}</td>
+              <td style="padding:6px; text-align:center; font-weight:bold;">${escapeHtml(item.quantity)}</td>
               <td style="padding:6px; text-align:right; font-family:monospace;">₹${item.wholesale_unit_cost.toFixed(2)}</td>
               <td style="padding:6px; text-align:right; font-family:monospace; color:#b45309;">₹${item.wholesale_total.toFixed(2)}</td>
               <td style="padding:6px; text-align:right; font-family:monospace;">₹${item.line_total.toFixed(2)}</td>
@@ -1727,10 +1784,10 @@ function renderInternalProfitReport(container, invoice) {
       <div style="background:#fff; border:1px solid #fde68a; padding:12px; border-radius:6px; font-size:12px; color:#92400e;">
         <strong style="display:block; margin-bottom:6px;">Logistics Reconciliation:</strong>
         <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:8px;">
-          <div>• Service: <strong>${del.deliveryService || 'Direct'}</strong></div>
-          <div>• Actual Delivery Fee Paid: <strong>₹${del.paidDeliveryFee || 0}</strong></div>
-          <div>• Packaging & Misc Cost: <strong>₹${del.packagingMisc || 0}</strong></div>
-          <div>• Charged to Customer: <strong>₹${cust.delivery_fee || 0}</strong></div>
+          <div>• Service: <strong>${escapeHtml(del.deliveryService || 'Direct')}</strong></div>
+          <div>• Actual Delivery Fee Paid: <strong>₹${escapeHtml(del.paidDeliveryFee || 0)}</strong></div>
+          <div>• Packaging & Misc Cost: <strong>₹${escapeHtml(del.packagingMisc || 0)}</strong></div>
+          <div>• Charged to Customer: <strong>₹${escapeHtml(cust.delivery_fee || 0)}</strong></div>
         </div>
       </div>
 
@@ -1754,7 +1811,7 @@ function renderWholesalerDispatchSheet(container, invoice) {
             WHOLESALER DISPATCH SHEET — RAJINDRA ELECTRONICS
           </h1>
           <div style="font-size:12px; color:#555; margin-top:2px;">
-            Order Ref: ${meta.invoice_no || 'N/A'} • Customer: ${meta.customer_name || 'N/A'} • Date: ${formatDate(meta.invoice_date)}
+            Order Ref: ${escapeHtml(meta.invoice_no || 'N/A')} • Customer: ${escapeHtml(meta.customer_name || 'N/A')} • Date: ${escapeHtml(formatDate(meta.invoice_date))}
           </div>
         </div>
         <div style="text-align:right;">
@@ -1778,8 +1835,8 @@ function renderWholesalerDispatchSheet(container, invoice) {
           ${items.map((item, idx) => `
             <tr style="border-bottom:1px solid #ddd;">
               <td style="padding:6px; color:#666;">${idx + 1}</td>
-              <td style="padding:6px; font-weight:bold; color:#000;">${item.name}</td>
-              <td style="padding:6px; text-align:center; font-weight:bold; font-size:14px;">${item.quantity}</td>
+              <td style="padding:6px; font-weight:bold; color:#000;">${escapeHtml(item.name)}</td>
+              <td style="padding:6px; text-align:center; font-weight:bold; font-size:14px;">${escapeHtml(item.quantity)}</td>
               <td style="padding:6px; text-align:right; font-family:monospace;">₹${item.wholesale_unit_cost.toFixed(2)}</td>
               <td style="padding:6px; text-align:center; color:#ccc;">[ &nbsp;&nbsp;&nbsp;&nbsp; ]</td>
             </tr>
@@ -1817,7 +1874,7 @@ function generateInvoiceWhatsAppText(invoice) {
 
   text += `\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
   text += `Subtotal (Taxable): ₹${(cust.subtotal || 0).toFixed(2)}\n`;
-  text += `GST (18%): ₹${(cust.total_gst || 0).toFixed(2)}\n`;
+  text += `Total GST: ₹${(cust.total_gst || 0).toFixed(2)}\n`;
   if (cust.is_free_delivery) {
     text += `Delivery Fee: *FREE (Order ≥ ₹700)*\n`;
   } else {

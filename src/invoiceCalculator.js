@@ -30,12 +30,15 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
 
   for (const item of items) {
     const qty = parseInt(item.quantity || item.qty, 10) || 1;
-    const wholesaleUnitCost = parseFloat(item.wholesale_unit_cost !== undefined ? item.wholesale_unit_cost : (item.wholesaleCost || 0));
-    const gstRate = parseFloat(item.gst_rate !== undefined ? item.gst_rate : 0.18);
+    const wholesaleUnitCost = parseFloat(item.wholesale_unit_cost !== undefined ? item.wholesale_unit_cost : (item.wholesaleCost || 0)) || 0;
+    const rawGst = (item.gst_rate !== undefined && item.gst_rate !== null && item.gst_rate !== '')
+      ? parseFloat(item.gst_rate)
+      : 0.18;
+    const gstRate = !Number.isNaN(rawGst) && rawGst >= 0 ? rawGst : 0.18;
 
     // Step 1: Pre-tax price is a rounded integer.
     // If not manually specified, calculate from wholesale with 25% target margin:
-    let unitPriceExclTax = parseFloat(item.unit_price_excl_tax !== undefined ? item.unit_price_excl_tax : (item.unitPriceExclTax || 0));
+    let unitPriceExclTax = parseFloat(item.unit_price_excl_tax !== undefined ? item.unit_price_excl_tax : (item.unitPriceExclTax || 0)) || 0;
     if (unitPriceExclTax <= 0 && wholesaleUnitCost > 0) {
       const targetIncl = wholesaleUnitCost * 1.25;
       unitPriceExclTax = Math.round(targetIncl / (1.0 + gstRate));
@@ -46,9 +49,10 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
     // Step 2: Unit Price Incl. GST
     const unitPriceInclGst = parseFloat((unitPriceExclTax * (1.0 + gstRate)).toFixed(2));
 
-    // Step 3: Line totals
+    // Step 3: Line totals & per-item GST
     const lineTotalExclTax = parseFloat((unitPriceExclTax * qty).toFixed(2));
     const lineTotal = parseFloat((qty * unitPriceInclGst).toFixed(2));
+    const lineGst = parseFloat((lineTotal - lineTotalExclTax).toFixed(2));
 
     subtotal += lineTotalExclTax;
 
@@ -67,8 +71,10 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
       wholesale_unit_cost: wholesaleUnitCost,
       unit_price_excl_tax: unitPriceExclTax,
       gst_rate: gstRate,
+      gst_pct: parseFloat((gstRate * 100).toFixed(2)),
       unit_price_incl_gst: unitPriceInclGst,
       line_total_excl_tax: lineTotalExclTax,
+      line_gst: lineGst,
       line_total: lineTotal,
       wholesale_total: wholesaleTotal,
       gross_profit: grossProfit,
@@ -78,7 +84,7 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
   }
 
   subtotal = parseFloat(subtotal.toFixed(2));
-  const totalGst = parseFloat((subtotal * 0.18).toFixed(2));
+  const totalGst = parseFloat(calculatedItems.reduce((sum, i) => sum + i.line_gst, 0).toFixed(2));
 
   // Delivery Rule: If product bill (subtotal + GST) < ₹700, add delivery fee
   const productBill = parseFloat((subtotal + totalGst).toFixed(2));

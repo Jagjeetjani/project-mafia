@@ -14,15 +14,19 @@ import {
   update as rtdbUpdate
 } from 'firebase/database';
 
+const env = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : {};
+
+// Support Vite environment variables for multi-environment / GitHub Secrets builds,
+// keeping the current config fallback until external Firebase secrets cutover is approved.
 export const firebaseConfig = {
-  apiKey: "AIzaSyD42FdIg6xJbGRsWisehrzPfTlsMVfM2E0",
-  authDomain: "project-mafia-d940c.firebaseapp.com",
-  databaseURL: "https://project-mafia-d940c-default-rtdb.asia-southeast1.firebasedatabase.app",
-  projectId: "project-mafia-d940c",
-  storageBucket: "project-mafia-d940c.firebasestorage.app",
-  messagingSenderId: "820279441636",
-  appId: "1:820279441636:web:09355e092efa17d97c54f1",
-  measurementId: "G-42B644YT7Q"
+  apiKey: env.VITE_FIREBASE_API_KEY || "AIzaSyD42FdIg6xJbGRsWisehrzPfTlsMVfM2E0",
+  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || "project-mafia-d940c.firebaseapp.com",
+  databaseURL: env.VITE_FIREBASE_DATABASE_URL || "https://project-mafia-d940c-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: env.VITE_FIREBASE_PROJECT_ID || "project-mafia-d940c",
+  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || "project-mafia-d940c.firebasestorage.app",
+  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || "820279441636",
+  appId: env.VITE_FIREBASE_APP_ID || "1:820279441636:web:09355e092efa17d97c54f1",
+  measurementId: env.VITE_FIREBASE_MEASUREMENT_ID || "G-42B644YT7Q"
 };
 
 let app = null;
@@ -166,10 +170,10 @@ export async function cloudGetAll(storeName) {
 
   return Object.entries(val).map(([key, item]) => {
     if (typeof item === 'object' && item !== null) {
-      const numKey = parseInt(key, 10);
+      const parsedKey = /^\d+$/.test(key) ? Number(key) : key;
       return {
         ...item,
-        id: item.id !== undefined ? item.id : (isNaN(numKey) ? key : numKey)
+        id: item.id !== undefined ? item.id : parsedKey
       };
     }
     return { id: key, value: item };
@@ -184,10 +188,11 @@ export async function cloudGetById(storeName, id) {
   const snap = await get(ref(rtdb, `${storeName}/${id}`));
   if (!snap.exists()) return null;
   const val = snap.val();
-  const numKey = parseInt(id, 10);
+  const keyStr = String(id);
+  const parsedKey = /^\d+$/.test(keyStr) ? Number(keyStr) : keyStr;
   return {
     ...val,
-    id: val.id !== undefined ? val.id : (isNaN(numKey) ? id : numKey)
+    id: val.id !== undefined ? val.id : parsedKey
   };
 }
 
@@ -234,10 +239,10 @@ export function subscribeToStore(storeName, callback) {
         }));
       } else {
         items = Object.entries(val).map(([key, item]) => {
-          const numKey = parseInt(key, 10);
+          const parsedKey = /^\d+$/.test(key) ? Number(key) : key;
           return {
             ...item,
-            id: item.id !== undefined ? item.id : (isNaN(numKey) ? key : numKey)
+            id: item.id !== undefined ? item.id : parsedKey
           };
         });
       }
@@ -247,4 +252,18 @@ export function subscribeToStore(storeName, callback) {
 
   activeListeners.set(storeName, unsubscribe);
   return unsubscribe;
+}
+
+/**
+ * Unsubscribe all active Firebase real-time store listeners (e.g. on logout)
+ */
+export function unsubscribeAllStores() {
+  for (const [, unsub] of activeListeners.entries()) {
+    try {
+      if (typeof unsub === 'function') unsub();
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+  activeListeners.clear();
 }

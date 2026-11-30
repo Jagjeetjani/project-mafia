@@ -2,8 +2,9 @@
  * Porter Delivery Batches & Allocation Page
  * Matches user's exact spreadsheet for batching wholesaler deliveries & dynamic per-order cost division
  */
-import { getPorterBatches, getAll, add, update, remove, syncPorterBatchAllocation } from '../db.js';
-import { formatCurrency, formatDate, showToast, showConfirm, formatDateForInput } from '../utils.js';
+import { getPorterBatches, getAll, add, update, remove, restoreFromTrash, syncPorterBatchAllocation } from '../db.js';
+import { formatCurrency, formatDate, showToast, showConfirm, showUndoToast, formatDateForInput, escapeHtml, normalizeId, idsEqual } from '../utils.js';
+import { isAdmin } from '../auth.js';
 import { openLotPdfModal } from './materials.js';
 
 let currentBatches = [];
@@ -69,6 +70,7 @@ export function renderPorterBatches() {
 }
 
 export async function initPorterBatches() {
+  if (!isAdmin()) return;
   await loadBatches();
   bindBatchEvents();
 }
@@ -159,39 +161,39 @@ function renderBatchTable() {
 
   tbody.innerHTML = currentBatches.map(b => `
     <tr>
-      <td class="cell-name"><strong style="color:var(--accent-purple)">${b.lotId}</strong></td>
-      <td class="cell-secondary">${formatDate(b.date)}</td>
-      <td>${b.wholesaler || 'Rajindra Electronics'}</td>
-      <td class="cell-money" style="font-weight:600; color:var(--accent-orange);">${formatCurrency(b.totalPorterCharge)}</td>
+      <td class="cell-name"><strong style="color:var(--accent-purple)">${escapeHtml(b.lotId)}</strong></td>
+      <td class="cell-secondary">${escapeHtml(formatDate(b.date))}</td>
+      <td>${escapeHtml(b.wholesaler || 'Rajindra Electronics')}</td>
+      <td class="cell-money" style="font-weight:600; color:var(--accent-orange);">${escapeHtml(formatCurrency(b.totalPorterCharge))}</td>
       <td>
         <span class="badge" style="background:rgba(124,58,237,0.15); color:var(--accent-purple); padding:3px 10px; border-radius:12px; font-weight:600;">
-          ${b.ordersCount || 0} orders
+          ${escapeHtml(b.ordersCount || 0)} orders
         </span>
       </td>
-      <td class="cell-money"><strong>${formatCurrency(b.deliveryCostPerOrder)}</strong></td>
+      <td class="cell-money"><strong>${escapeHtml(formatCurrency(b.deliveryCostPerOrder))}</strong></td>
       <td>
-        <span class="status-pill status-${(b.deliveryStatus || 'delivered').toLowerCase().replace(' ', '-')}">
-          ${b.deliveryStatus || 'Delivered'}
+        <span class="status-pill status-${escapeHtml((b.deliveryStatus || 'delivered').toLowerCase().replace(/\s+/g, '-'))}">
+          ${escapeHtml(b.deliveryStatus || 'Delivered')}
         </span>
       </td>
       <td>
         <span style="font-size:0.8rem; color:var(--text-secondary); background:var(--bg-tertiary); padding:2px 8px; border-radius:4px; border:1px solid var(--border-secondary);">
-          ${b.allocationMode || 'Equal Split'}
+          ${escapeHtml(b.allocationMode || 'Equal Split')}
         </span>
       </td>
-      <td class="cell-money" style="color:var(--text-secondary)">${formatCurrency(b.totalWholesaleCost)}</td>
+      <td class="cell-money" style="color:var(--text-secondary)">${escapeHtml(formatCurrency(b.totalWholesaleCost))}</td>
       <td>
         <div class="row-actions">
-          <button title="Print Multi-Page Packet & Numbered Lists" class="btn-print-lot-packet" data-lot="${b.lotId}" style="color:var(--accent-purple)">
+          <button title="Print Multi-Page Packet & Numbered Lists" class="btn-print-lot-packet" data-lot="${escapeHtml(b.lotId)}" style="color:var(--accent-purple)">
             <span class="material-icons-round">print</span>
           </button>
-          <button title="Auto-Sync & Re-Split to Orders" class="btn-sync-batch" data-lot="${b.lotId}" style="color:var(--accent-green)">
+          <button title="Auto-Sync & Re-Split to Orders" class="btn-sync-batch" data-lot="${escapeHtml(b.lotId)}" style="color:var(--accent-green)">
             <span class="material-icons-round">sync</span>
           </button>
-          <button title="Edit Batch" class="btn-edit-batch" data-id="${b.id}">
+          <button title="Edit Batch" class="btn-edit-batch" data-id="${escapeHtml(b.id)}">
             <span class="material-icons-round">edit</span>
           </button>
-          <button title="Delete" class="delete btn-delete-batch" data-id="${b.id}">
+          <button title="Delete" class="delete btn-delete-batch" data-id="${escapeHtml(b.id)}">
             <span class="material-icons-round">delete</span>
           </button>
         </div>
@@ -242,29 +244,39 @@ function bindBatchEvents() {
     }
 
     if (editBtn) {
-      const id = parseInt(editBtn.dataset.id);
-      const batch = currentBatches.find(b => b.id === id);
+      const id = normalizeId(editBtn.dataset.id);
+      const batch = currentBatches.find(b => idsEqual(b.id, id));
       if (batch) openBatchModal(batch);
     }
 
     if (deleteBtn) {
-      const id = parseInt(deleteBtn.dataset.id);
-      showConfirm({
-        title: 'Delete Delivery Batch',
-        message: 'Are you sure you want to delete this batch?',
-        confirmText: 'Delete',
-        danger: true,
-        onConfirm: async () => {
-          await remove('porterBatches', id);
-          showToast('Batch deleted');
-          await loadBatches();
+      const id = normalizeId(deleteBtn.dataset.id);
+      const batch = currentBatches.find(b => idsEqual(b.id, id));
+      const confirmed = await showConfirm(
+        'Delete Delivery Batch',
+        `Are you sure you want to delete batch ${batch?.lotId || `#${id}`}? Linked orders will be unbatched.`
+      );
+      if (confirmed) {
+        const res = await remove('porterBatches', id);
+        showToast('Batch deleted');
+        await loadBatches();
+        if (res?.trashRecordId) {
+          showUndoToast(`Deleted batch ${batch?.lotId || id}`, async () => {
+            await restoreFromTrash(res.trashRecordId);
+            showToast('Delivery batch restored!', 'success');
+            await loadBatches();
+          });
         }
-      });
+      }
     }
   });
 }
 
 export function openBatchModal(batch = null) {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const isEdit = !!batch;
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
@@ -281,19 +293,19 @@ export function openBatchModal(batch = null) {
       <form id="batch-form" class="form-grid">
         <div class="form-group">
           <label class="form-label">LOT ID * (e.g. LOT-08)</label>
-          <input class="form-input" type="text" name="lotId" value="${batch?.lotId || 'LOT-' + String(currentBatches.length + 1).padStart(2, '0')}" required />
+          <input class="form-input" type="text" name="lotId" value="${escapeHtml(batch?.lotId || 'LOT-' + String(currentBatches.length + 1).padStart(2, '0'))}" required />
         </div>
         <div class="form-group">
           <label class="form-label">Delivery Date</label>
-          <input class="form-input" type="date" name="date" value="${formatDateForInput(batch?.date) || new Date().toISOString().split('T')[0]}" required />
+          <input class="form-input" type="date" name="date" value="${escapeHtml(formatDateForInput(batch?.date) || new Date().toISOString().split('T')[0])}" required />
         </div>
         <div class="form-group">
           <label class="form-label">Wholesaler</label>
-          <input class="form-input" type="text" name="wholesaler" value="${batch?.wholesaler || 'Rajindra Electronics'}" />
+          <input class="form-input" type="text" name="wholesaler" value="${escapeHtml(batch?.wholesaler || 'Rajindra Electronics')}" />
         </div>
         <div class="form-group">
           <label class="form-label">Total Porter Charge (₹) *</label>
-          <input class="form-input" type="number" step="0.01" name="totalPorterCharge" id="modal-total-porter" value="${batch?.totalPorterCharge || 0}" required />
+          <input class="form-input" type="number" step="0.01" name="totalPorterCharge" id="modal-total-porter" value="${escapeHtml(batch?.totalPorterCharge || 0)}" required />
         </div>
         <div class="form-group">
           <label class="form-label">Allocation Mode</label>
@@ -312,7 +324,7 @@ export function openBatchModal(batch = null) {
         </div>
         <div class="form-group full-width">
           <label class="form-label">Batch Notes</label>
-          <textarea class="form-textarea" name="notes" placeholder="Notes about this delivery lot...">${batch?.notes || ''}</textarea>
+          <textarea class="form-textarea" name="notes" placeholder="Notes about this delivery lot...">${escapeHtml(batch?.notes || '')}</textarea>
         </div>
       </form>
     </div>
@@ -346,6 +358,7 @@ export function openBatchModal(batch = null) {
     try {
       if (isEdit) {
         data.id = batch.id;
+        if (batch.displayId !== undefined) data.displayId = batch.displayId;
         data.ordersCount = batch.ordersCount || 0;
         data.totalWholesaleCost = batch.totalWholesaleCost || 0;
         data.deliveryCostPerOrder = batch.deliveryCostPerOrder || 0;

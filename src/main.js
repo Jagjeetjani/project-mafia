@@ -4,8 +4,9 @@
  * Enhanced with Role-Based Access Control (RBAC), Work Portal & Delegation
  */
 import {
-  initDB, getAll, bulkAdd, count, add, clearStore, update,
-  resetProjectOrdersToSeed, resetMaterialOrdersToSeed
+  initDB, getAll, bulkAdd, count, clearStore, update,
+  resetProjectOrdersToSeed, resetMaterialOrdersToSeed,
+  clearSensitiveSessionData, isStoreCloudVerified
 } from './db.js';
 import { isCloudConnected } from './firebase.js';
 import { getCurrentUser, logout, isAdmin, isWorker, checkAndSeedTeam } from './auth.js';
@@ -21,7 +22,20 @@ import { renderCustomers, initCustomers, openCustomerModal } from './pages/custo
 import { renderInvoices, initInvoices, openCreateInvoiceModal } from './pages/invoices.js';
 import { renderImportExport, initImportExport } from './pages/importExport.js';
 import { seedProjectOrders, seedMaterialOrders, seedPorterBatches } from './seedData.js';
-import { showToast, formatCurrency, formatDate, cleanCustomerName } from './utils.js';
+import { showToast, formatCurrency, formatDate, cleanCustomerName, escapeHtml, sanitizeCssColor, idsEqual } from './utils.js';
+
+// Register PWA Service Worker externally (CSP script-src 'self' compliant)
+if (
+  typeof window !== 'undefined' &&
+  'serviceWorker' in navigator &&
+  (window.location.protocol === 'https:' || window.location.hostname === 'localhost')
+) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch((err) => {
+      console.warn('PWA SW registration failed:', err);
+    });
+  });
+}
 
 // Route Definitions with Role Guards
 const routes = {
@@ -42,10 +56,18 @@ let currentPage = 'dashboard';
 // Initialize Application
 document.addEventListener('DOMContentLoaded', async () => {
   try {
-    await initDB();
-    await checkAndSeedDatabase();
+    const bootUser = getCurrentUser();
+    // Phase 1 Security: Only pre-load public profile list before login; gate business stores behind authenticated session
+    await initDB(bootUser ? null : ['teamMembers']);
     await checkAndSeedTeam();
-    await updateSidebarBadges();
+
+    if (bootUser?.role === 'admin') {
+      await checkAndSeedDatabase();
+    }
+    if (bootUser) {
+      await updateSidebarBadges();
+    }
+
     setupNavigation();
     setupGlobalSearch();
     setupQuickAdd();
@@ -58,6 +80,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Cross-device real-time sync listener:
     // When any device modifies data, instantly refresh badges and active view without scroll jumping or wiping inputs!
     window.addEventListener('cloud-data-changed', async (e) => {
+      if (!getCurrentUser()) return;
       const { storeName } = e.detail || {};
       await updateSidebarBadges();
 
@@ -71,6 +94,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         workTasks: 'tasks',
         teamMembers: 'team',
       };
+
+      if (routes[currentPage]?.adminOnly && !isAdmin()) return;
 
       if (currentPage === 'dashboard' || (storeToRouteMap[storeName] && currentPage === storeToRouteMap[storeName])) {
         const overlay = document.getElementById('modal-overlay');
@@ -133,6 +158,12 @@ document.addEventListener('DOMContentLoaded', async () => {
  * Seed database if completely empty in cloud
  */
 async function checkAndSeedDatabase() {
+  // Never seed business stores offline if cloud verification failed — prevents corrupting/duplicating data
+  if (!isStoreCloudVerified('projectOrders') || !isStoreCloudVerified('materialOrders')) {
+    console.warn('Skipping automatic business DB seeding because Firebase cloud verification did not succeed.');
+    return;
+  }
+
   const pCount = await count('projectOrders');
   const mCount = await count('materialOrders');
   const bCount = await count('porterBatches');
@@ -145,8 +176,8 @@ async function checkAndSeedDatabase() {
     await syncCustomerDirectory(true);
   }
 
-  // Seed Porter Batches if empty
-  if (bCount === 0 && seedPorterBatches && seedPorterBatches.length > 0) {
+  // Seed Porter Batches if empty and cloud-verified
+  if (bCount === 0 && isStoreCloudVerified('porterBatches') && seedPorterBatches && seedPorterBatches.length > 0) {
     console.log('Seeding initial Porter Batches to Firebase Cloud...');
     await bulkAdd('porterBatches', JSON.parse(JSON.stringify(seedPorterBatches)));
   }
@@ -157,7 +188,7 @@ async function checkAndSeedDatabase() {
     const materials = await getAll('materialOrders');
     for (const p of projects) {
       if (p.materialOrderId) {
-        const m = materials.find(mat => mat.id === p.materialOrderId);
+        const m = materials.find(mat => idsEqual(mat.id, p.materialOrderId));
         if (m && m.batchId && (!p.batchId || !p.lotListNumber)) {
           p.batchId = m.batchId;
           p.lotListNumber = m.lotListNumber || 1;
@@ -253,6 +284,18 @@ export async function forceSyncPreloadedData() {
  */
 export async function updateSidebarBadges() {
   try {
+    const user = getCurrentUser();
+    if (!user) return;
+
+    if (user.role !== 'admin') {
+      const tCount = await count('workTasks');
+      const badgeT = document.getElementById('badge-tasks');
+      const bottomT = document.getElementById('bottom-badge-tasks');
+      if (badgeT) badgeT.textContent = tCount;
+      if (bottomT) bottomT.textContent = tCount;
+      return;
+    }
+
     const [pCount, aCount, mCount, bCount, tCount] = await Promise.all([
       count('projectOrders'),
       count('assignmentOrders'),
@@ -291,8 +334,20 @@ export async function updateSidebarBadges() {
  * Setup Role-Based Access Control and Auth Listeners
  */
 function setupAuthListeners() {
-  window.addEventListener('auth-changed', (e) => {
-    setupAppForRole(e.detail?.user);
+  window.addEventListener('auth-changed', async (e) => {
+    const user = e.detail?.user || null;
+    if (!user) {
+      await clearSensitiveSessionData();
+      setupAppForRole(null);
+      return;
+    }
+
+    await initDB();
+    if (user.role === 'admin') {
+      await checkAndSeedDatabase();
+    }
+    await updateSidebarBadges();
+    setupAppForRole(user);
   });
 
   document.getElementById('btn-logout')?.addEventListener('click', () => {
@@ -303,8 +358,21 @@ function setupAuthListeners() {
 export function setupAppForRole(user) {
   const loginOverlay = document.getElementById('login-overlay-root');
   const appContainer = document.getElementById('app');
+  const searchBar = document.querySelector('.topbar-search');
+  const searchInput = document.getElementById('global-search');
+  const searchDropdown = document.getElementById('global-search-results');
+  const notifBtn = document.getElementById('btn-notifications');
+  const notifDropdown = document.getElementById('notifications-dropdown');
+  const quickAddBtn = document.getElementById('btn-quick-add');
 
   if (!user) {
+    if (searchBar) searchBar.style.display = 'none';
+    if (notifBtn) notifBtn.style.display = 'none';
+    if (quickAddBtn) quickAddBtn.style.display = 'none';
+    if (searchDropdown) searchDropdown.classList.add('hidden');
+    if (notifDropdown) notifDropdown.classList.add('hidden');
+    if (searchInput) searchInput.value = '';
+
     if (loginOverlay) {
       loginOverlay.innerHTML = renderLoginPage();
       loginOverlay.classList.remove('hidden');
@@ -326,11 +394,23 @@ export function setupAppForRole(user) {
   const avatarEl = document.getElementById('auth-avatar');
   if (nameEl) nameEl.textContent = user.name;
   if (avatarEl) {
-    avatarEl.textContent = user.name.charAt(0).toUpperCase();
-    avatarEl.style.background = user.avatarColor || '#6366f1';
+    avatarEl.textContent = (user.name || '?').charAt(0).toUpperCase();
+    avatarEl.style.background = sanitizeCssColor(user.avatarColor);
   }
 
   const isUserAdmin = user.role === 'admin';
+
+  // Restrict global financial search, financial notifications & quick-add strictly to Admins
+  if (searchBar) searchBar.style.display = isUserAdmin ? '' : 'none';
+  if (notifBtn) notifBtn.style.display = isUserAdmin ? '' : 'none';
+  if (quickAddBtn) quickAddBtn.style.display = isUserAdmin ? '' : 'none';
+  if (!isUserAdmin) {
+    if (searchDropdown) searchDropdown.classList.add('hidden');
+    if (notifDropdown) notifDropdown.classList.add('hidden');
+    if (searchInput) searchInput.value = '';
+  } else {
+    refreshNotifications(document.getElementById('notification-dot'), notifDropdown);
+  }
 
   // Toggle admin-only navigation links
   document.querySelectorAll('.admin-only-nav').forEach(el => {
@@ -377,7 +457,8 @@ export function setupAppForRole(user) {
  */
 export async function navigate(pageId) {
   const user = getCurrentUser();
-  const isUserWorker = user && user.role === 'worker';
+  if (!user) return;
+  const isUserWorker = user.role !== 'admin';
 
   // Role guard: Workers cannot access admin-only pages
   if (isUserWorker && routes[pageId]?.adminOnly) {
@@ -492,6 +573,10 @@ function setupQuickAdd() {
 }
 
 function openQuickAddMenu() {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
@@ -623,6 +708,7 @@ function setupGlobalSearch() {
   });
 
   searchInput.addEventListener('input', (e) => {
+    if (!isAdmin()) return;
     // Close notifications immediately when searching
     document.getElementById('notifications-dropdown')?.classList.add('hidden');
     updateClearBtnVisibility();
@@ -640,6 +726,7 @@ function setupGlobalSearch() {
   });
 
   searchInput.addEventListener('focus', () => {
+    if (!isAdmin()) return;
     // Close notifications immediately
     document.getElementById('notifications-dropdown')?.classList.add('hidden');
 
@@ -650,6 +737,7 @@ function setupGlobalSearch() {
 }
 
 async function performGlobalSearch(query, resultsContainer) {
+  if (!isAdmin()) return;
   const [projects, materials, customers] = await Promise.all([
     getAll('projectOrders'),
     getAll('materialOrders'),
@@ -678,7 +766,7 @@ async function performGlobalSearch(query, resultsContainer) {
   if (totalMatches === 0) {
     resultsContainer.innerHTML = `
       <div style="padding: 16px; text-align: center; color: var(--text-tertiary); font-size: 0.85rem;">
-        No results found for "${query}"
+        No results found for "${escapeHtml(query)}"
       </div>
     `;
     resultsContainer.classList.remove('hidden');
@@ -691,11 +779,11 @@ async function performGlobalSearch(query, resultsContainer) {
     html += `<div class="search-section-title">Project Orders (${matchedProjects.length})</div>`;
     matchedProjects.forEach(p => {
       html += `
-        <div class="search-result-item" data-type="project" data-id="${p.id}">
+        <div class="search-result-item" data-type="project" data-id="${escapeHtml(p.id)}">
           <span class="material-icons-round" style="color:var(--accent-purple)">inventory_2</span>
           <div style="flex:1; min-width:0;">
-            <div style="font-weight:600; color:var(--text-primary);">${p.projectName}</div>
-            <div style="font-size:0.75rem; color:var(--text-secondary);">${p.name} • ${formatCurrency(p.payment)} • ${p.status}</div>
+            <div style="font-weight:600; color:var(--text-primary);">${escapeHtml(p.projectName)}</div>
+            <div style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(p.name)} • ${escapeHtml(formatCurrency(p.payment))} • ${escapeHtml(p.status)}</div>
           </div>
         </div>
       `;
@@ -706,11 +794,11 @@ async function performGlobalSearch(query, resultsContainer) {
     html += `<div class="search-section-title">Material Orders (${matchedMaterials.length})</div>`;
     matchedMaterials.forEach(m => {
       html += `
-        <div class="search-result-item" data-type="material" data-id="${m.id}">
+        <div class="search-result-item" data-type="material" data-id="${escapeHtml(m.id)}">
           <span class="material-icons-round" style="color:var(--accent-green)">shopping_cart</span>
           <div style="flex:1; min-width:0;">
-            <div style="font-weight:600; color:var(--text-primary);">${m.materialItem}</div>
-            <div style="font-size:0.75rem; color:var(--text-secondary);">${m.customerName} • ${formatCurrency(m.totalPrice)} • ${m.orderStatus}</div>
+            <div style="font-weight:600; color:var(--text-primary);">${escapeHtml(m.materialItem)}</div>
+            <div style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(m.customerName)} • ${escapeHtml(formatCurrency(m.totalPrice))} • ${escapeHtml(m.orderStatus)}</div>
           </div>
         </div>
       `;
@@ -721,11 +809,11 @@ async function performGlobalSearch(query, resultsContainer) {
     html += `<div class="search-section-title">Customers (${matchedCustomers.length})</div>`;
     matchedCustomers.forEach(c => {
       html += `
-        <div class="search-result-item" data-type="customer" data-id="${c.id}">
+        <div class="search-result-item" data-type="customer" data-id="${escapeHtml(c.id)}">
           <span class="material-icons-round" style="color:var(--accent-blue)">person</span>
           <div style="flex:1; min-width:0;">
-            <div style="font-weight:600; color:var(--text-primary);">${c.name}</div>
-            <div style="font-size:0.75rem; color:var(--text-secondary);">${c.phone || 'No phone'}</div>
+            <div style="font-weight:600; color:var(--text-primary);">${escapeHtml(c.name)}</div>
+            <div style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(c.phone || 'No phone')}</div>
           </div>
         </div>
       `;
@@ -768,6 +856,7 @@ function setupNotifications() {
 
   notifBtn.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (!isAdmin()) return;
 
     // Close search dropdown immediately
     document.getElementById('global-search-results')?.classList.add('hidden');
@@ -803,6 +892,12 @@ function setupNotifications() {
 }
 
 async function refreshNotifications(dot, dropdown) {
+  if (!isAdmin()) {
+    if (dot) dot.style.display = 'none';
+    if (dropdown) dropdown.innerHTML = '';
+    return;
+  }
+  if (!dropdown) return;
   try {
     const [projects, materials] = await Promise.all([
       getAll('projectOrders'),
@@ -944,6 +1039,7 @@ function setupKeyboardShortcuts() {
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
       e.preventDefault();
+      if (!isAdmin()) return;
       const search = document.getElementById('global-search');
       if (search) {
         search.focus();

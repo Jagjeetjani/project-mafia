@@ -5,8 +5,9 @@
 import { bulkAdd, exportAllData, importData, clearStore, getAll } from '../db.js';
 import {
   parseCSV, toCSV, downloadFile, showToast, showConfirm,
-  parseCurrency, normalizeStatus
+  parseCurrency, normalizeStatus, escapeHtml
 } from '../utils.js';
+import { isAdmin } from '../auth.js';
 
 export function renderImportExport() {
   return `
@@ -109,7 +110,7 @@ export function renderImportExport() {
             </div>
             <h4>Full Backup (JSON)</h4>
           </div>
-          <p>Download complete backup of all data (projects, materials, customers, invoices) from Firebase Cloud.</p>
+          <p>Download complete backup of all 11 cloud stores (projects, materials, assignments, batches, customers, invoices, tasks, expenses, catalog, templates, team) as JSON.</p>
         </div>
         <div class="import-option" id="btn-clear-all" style="border-color: rgba(239,68,68,0.2);">
           <div style="display:flex; align-items:center; gap:12px; margin-bottom:12px;">
@@ -129,6 +130,7 @@ let pendingImportData = null;
 let pendingImportType = '';
 
 export function initImportExport() {
+  if (!isAdmin()) return;
   bindImportExportEvents();
 }
 
@@ -176,6 +178,7 @@ function bindImportExportEvents() {
 
   // Clear all
   document.getElementById('btn-clear-all')?.addEventListener('click', async () => {
+    if (!isAdmin()) return;
     const confirmed = await showConfirm(
       'Clear All Cloud Data',
       'This will permanently delete ALL your data in Firebase Cloud (projects, materials, customers, and invoices). This action CANNOT be undone!'
@@ -183,10 +186,13 @@ function bindImportExportEvents() {
     if (confirmed) {
       await clearStore('projectOrders');
       await clearStore('materialOrders');
+      await clearStore('assignmentOrders');
+      await clearStore('workTasks');
+      await clearStore('staffExpenses');
       await clearStore('customers');
       await clearStore('invoices');
       await clearStore('porterBatches');
-      showToast('All cloud data has been cleared');
+      showToast('All business & operational cloud data has been cleared');
     }
   });
 
@@ -334,7 +340,7 @@ function showImportPreview(data, type) {
   let html = `
     <table class="data-table">
       <thead>
-        <tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr>
+        <tr>${headers.map(h => `<th>${escapeHtml(h)}</th>`).join('')}</tr>
       </thead>
       <tbody>
   `;
@@ -344,23 +350,23 @@ function showImportPreview(data, type) {
     if (type === 'projectOrders') {
       html += `
         <tr>
-          <td>${row.name}</td>
-          <td>${row.projectName}</td>
+          <td>${escapeHtml(row.name)}</td>
+          <td>${escapeHtml(row.projectName)}</td>
           <td>₹${row.payment.toLocaleString('en-IN')}</td>
           <td>₹${row.received.toLocaleString('en-IN')}</td>
-          <td>${row.orderDate}</td>
-          <td><span class="badge badge-${row.status}">${row.status}</span></td>
+          <td>${escapeHtml(row.orderDate)}</td>
+          <td><span class="badge badge-${escapeHtml(row.status)}">${escapeHtml(row.status)}</span></td>
         </tr>
       `;
     } else {
       html += `
         <tr>
-          <td>${row.customerName}</td>
-          <td>${row.orderType}</td>
-          <td>${row.materialItem}</td>
-          <td>${row.qty}</td>
+          <td>${escapeHtml(row.customerName)}</td>
+          <td>${escapeHtml(row.orderType)}</td>
+          <td>${escapeHtml(row.materialItem)}</td>
+          <td>${escapeHtml(row.qty)}</td>
           <td>₹${row.totalPrice.toLocaleString('en-IN')}</td>
-          <td><span class="badge badge-${row.orderStatus}">${row.orderStatus}</span></td>
+          <td><span class="badge badge-${escapeHtml(row.orderStatus)}">${escapeHtml(row.orderStatus)}</span></td>
         </tr>
       `;
     }
@@ -376,7 +382,7 @@ function showImportPreview(data, type) {
 }
 
 async function confirmImport() {
-  if (!pendingImportData || pendingImportData.length === 0) return;
+  if (!isAdmin() || !pendingImportData || pendingImportData.length === 0) return;
 
   try {
     const count = await bulkAdd(pendingImportType, pendingImportData);

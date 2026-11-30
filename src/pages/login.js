@@ -3,8 +3,8 @@
  * Fast 1-Tap PIN login for workshop tablets & mobile phones
  */
 import { getAll } from '../db.js';
-import { authenticate, getCurrentUser } from '../auth.js';
-import { showToast } from '../utils.js';
+import { authenticate } from '../auth.js';
+import { showToast, escapeHtml, sanitizeCssColor } from '../utils.js';
 
 export function renderLoginPage() {
   return `
@@ -38,7 +38,7 @@ export function renderLoginPage() {
             </div>
           </div>
 
-          <form id="pin-form" onsubmit="return false;">
+          <form id="pin-form">
             <div class="form-group" style="margin-bottom:12px;">
               <label class="form-label" style="text-align:center;">Enter 4-Digit Security PIN</label>
               <input type="password" id="pin-input" maxlength="6" inputmode="numeric" class="form-input pin-input-field" placeholder="••••" autocomplete="current-password" autofocus />
@@ -71,10 +71,10 @@ export function renderLoginPage() {
           </form>
         </div>
 
-        <!-- Default Credentials Helper -->
+        <!-- Security Helper -->
         <div class="login-footer-info">
           <span class="material-icons-round" style="font-size:14px; vertical-align:middle; color:var(--accent-primary-light);">lock</span>
-          <span>Default PIN for all profiles is <strong>1234</strong></span>
+          <span>Select your profile and enter your security PIN</span>
         </div>
       </div>
     </div>
@@ -94,16 +94,17 @@ export async function initLoginPage() {
       return;
     }
 
-    grid.innerHTML = members.map(m => {
-      const color = m.avatarColor || '#6366f1';
+    grid.innerHTML = members.filter(m => m.active !== false).map(m => {
+      const color = sanitizeCssColor(m.avatarColor);
+      const displayName = m.name || m.username || '?';
       return `
-        <div class="staff-card" data-username="${m.username}" data-name="${m.name}" data-role="${m.role}" data-specialty="${m.specialty || ''}" data-color="${color}">
+        <div class="staff-card" data-username="${escapeHtml(m.username)}" data-name="${escapeHtml(displayName)}" data-role="${escapeHtml(m.role)}" data-specialty="${escapeHtml(m.specialty || '')}" data-color="${escapeHtml(color)}">
           <div class="staff-card-avatar" style="background:${color};">
-            ${m.name.charAt(0).toUpperCase()}
+            ${escapeHtml(displayName.charAt(0).toUpperCase())}
           </div>
           <div class="staff-card-content">
-            <div class="staff-card-name">${m.name}</div>
-            <div class="staff-card-specialty">${m.specialty || 'Operations'}</div>
+            <div class="staff-card-name">${escapeHtml(displayName)}</div>
+            <div class="staff-card-specialty">${escapeHtml(m.specialty || 'Operations')}</div>
           </div>
         </div>
       `;
@@ -125,7 +126,7 @@ export async function initLoginPage() {
 
   } catch (err) {
     console.error('Error loading team profiles:', err);
-    grid.innerHTML = `<div style="color:var(--text-danger); text-align:center;">Failed to load profiles: ${err.message}</div>`;
+    grid.innerHTML = `<div style="color:var(--text-danger); text-align:center;">Failed to load profiles: ${escapeHtml(err.message)}</div>`;
   }
 
   setupPinPad();

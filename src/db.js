@@ -13,14 +13,95 @@ import {
   cloudGetAll,
   cloudGetById,
   subscribeToStore,
+  unsubscribeAllStores,
   CLOUD_STORES
 } from './firebase.js';
 import catalogData from './data/catalog.json';
 import { defaultProjectRecipes } from './data/projectRecipes.js';
+import { normalizeId, idsEqual, getDisplayId, round2 } from './utils.js';
 
 // In-memory responsive cache for instant UI performance
 const memoryCache = new Map();
-let isInitialized = false;
+const initializedStores = new Set();
+const cloudVerifiedStores = new Set();
+let flushOfflinePromise = null;
+
+export function isStoreCloudVerified(storeName) {
+  return cloudVerifiedStores.has(storeName);
+}
+
+const STORE_ID_PREFIXES = {
+  projectOrders: 'prj',
+  materialOrders: 'mat',
+  customers: 'cus',
+  invoices: 'inv',
+  porterBatches: 'lot',
+  assignmentOrders: 'asg',
+  workTasks: 'tsk',
+  staffExpenses: 'exp',
+  teamMembers: 'tm',
+  catalog: 'cat',
+  projectTemplates: 'tpl'
+};
+
+export function generateUniqueId(storeName = 'pm') {
+  const prefix = STORE_ID_PREFIXES[storeName] || 'pm';
+  const ts = Date.now().toString(36);
+  let randHex = '';
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(4);
+      crypto.getRandomValues(bytes);
+      randHex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {
+    // Fallback below if Web Crypto is unavailable
+  }
+  if (!randHex) {
+    randHex = Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0');
+  }
+  return `${prefix}_${ts}_${randHex}`;
+}
+
+function getNextDisplayId(items = []) {
+  let maxDisplay = 0;
+  for (const item of items) {
+    const raw = getDisplayId(item);
+    const n = typeof raw === 'number'
+      ? raw
+      : (/^\d+$/.test(String(raw ?? '').trim()) ? Number(raw) : NaN);
+    if (!Number.isNaN(n) && n > maxDisplay) maxDisplay = n;
+  }
+  return maxDisplay + 1;
+}
+
+const PRE_AUTH_STORES = ['teamMembers'];
+const WORKER_STORES = ['teamMembers', 'workTasks', 'staffExpenses', 'projectOrders', 'assignmentOrders'];
+
+function getSessionRole() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('pm_auth_user') : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && (parsed.role === 'admin' || parsed.role === 'worker')) {
+      return parsed.role;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function getAllowedStoresForSession(roleOverride = undefined) {
+  const role = roleOverride !== undefined ? roleOverride : getSessionRole();
+  if (role === 'admin') return [...CLOUD_STORES];
+  if (role === 'worker') return [...WORKER_STORES];
+  return [...PRE_AUTH_STORES];
+}
+
+export function isStoreAllowedForSession(storeName) {
+  return getAllowedStoresForSession().includes(storeName);
+}
 
 // === Local IndexedDB Offline Storage & Sync Queue ===
 const DB_NAME = 'project-mafia-offline-db';
@@ -75,7 +156,10 @@ export async function bulkSaveToLocalStore(storeName, items) {
 export async function deleteFromLocalStore(storeName, id) {
   try {
     const db = await getLocalDB();
-    await db.delete(storeName, id);
+    const key = normalizeId(id);
+    if (key !== null) {
+      await db.delete(storeName, key);
+    }
   } catch (e) {
     console.warn(`Local DB delete error (${storeName}):`, e);
   }
@@ -93,10 +177,20 @@ export async function loadFromLocalStore(storeName) {
 export async function queueOfflineAction(action, storeName, data) {
   try {
     const db = await getLocalDB();
+    const targetId = data?.id;
+    // Coalesce stale pending actions for the same record in this store
+    if (targetId !== undefined && targetId !== null) {
+      const existingQueue = await db.getAll('_syncQueue');
+      for (const entry of existingQueue) {
+        if (entry.storeName === storeName && idsEqual(entry.data?.id, targetId)) {
+          await db.delete('_syncQueue', entry.queueId);
+        }
+      }
+    }
     await db.add('_syncQueue', {
       action,
       storeName,
-      data,
+      data: data ? JSON.parse(JSON.stringify(data)) : data,
       timestamp: Date.now()
     });
   } catch (e) {
@@ -105,31 +199,42 @@ export async function queueOfflineAction(action, storeName, data) {
 }
 
 export async function flushOfflineQueue() {
-  try {
-    const db = await getLocalDB();
-    const queue = await db.getAll('_syncQueue');
-    if (!queue || queue.length === 0) return 0;
+  if (flushOfflinePromise) return flushOfflinePromise;
 
-    let flushed = 0;
-    for (const item of queue) {
-      try {
-        if (item.action === 'save' && item.data) {
-          await cloudSave(item.storeName, item.data);
-        } else if (item.action === 'delete' && item.data?.id) {
-          await cloudDelete(item.storeName, item.data.id);
+  flushOfflinePromise = (async () => {
+    try {
+      const db = await getLocalDB();
+      const queue = await db.getAll('_syncQueue');
+      if (!queue || queue.length === 0) return 0;
+
+      // Sort chronologically so coalesced operations execute in timestamp order
+      queue.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+      let flushed = 0;
+      for (const item of queue) {
+        try {
+          if (item.action === 'save' && item.data) {
+            await cloudSave(item.storeName, item.data);
+          } else if (item.action === 'delete' && item.data?.id !== undefined && item.data?.id !== null) {
+            await cloudDelete(item.storeName, item.data.id);
+          }
+          await db.delete('_syncQueue', item.queueId);
+          flushed++;
+        } catch (err) {
+          console.warn('Could not flush item:', item, err);
+          break; // Stop if network still offline
         }
-        await db.delete('_syncQueue', item.queueId);
-        flushed++;
-      } catch (err) {
-        console.warn('Could not flush item:', item, err);
-        break; // Stop if network still offline
       }
+      return flushed;
+    } catch (e) {
+      console.warn('Flush offline queue error:', e);
+      return 0;
+    } finally {
+      flushOfflinePromise = null;
     }
-    return flushed;
-  } catch (e) {
-    console.warn('Flush offline queue error:', e);
-    return 0;
-  }
+  })();
+
+  return flushOfflinePromise;
 }
 
 export async function restoreFromTrash(trashRecordId) {
@@ -138,8 +243,35 @@ export async function restoreFromTrash(trashRecordId) {
     const record = await db.get('_trash', trashRecordId);
     if (!record || !record.item) return false;
 
-    const { storeName, item } = record;
-    await add(storeName, item);
+    const { storeName, item, relatedRestores = [] } = record;
+    await ensureStoreReady(storeName, true);
+
+    const restoredItem = JSON.parse(JSON.stringify(item));
+    // Restore exact original record using its preserved id (never calling add())
+    await update(storeName, restoredItem);
+
+    // Restore snapshots / foreign keys that were unlinked cleanly upon deletion
+    for (const rel of relatedRestores) {
+      try {
+        if (!isStoreAllowedForSession(rel.storeName)) continue;
+        if (rel.fullRestore) {
+          await update(rel.storeName, JSON.parse(JSON.stringify(rel.fullRestore)));
+        } else if (rel.prev && rel.id !== undefined && rel.id !== null) {
+          const target = await getById(rel.storeName, rel.id);
+          if (target) {
+            Object.assign(target, rel.prev);
+            await update(rel.storeName, target);
+          }
+        }
+      } catch (relErr) {
+        console.warn('Related restore warning:', rel, relErr);
+      }
+    }
+
+    if (storeName === 'materialOrders' && restoredItem.batchId) {
+      await syncPorterBatchAllocation(restoredItem.batchId);
+    }
+
     await db.delete('_trash', trashRecordId);
     return true;
   } catch (e) {
@@ -149,15 +281,20 @@ export async function restoreFromTrash(trashRecordId) {
 }
 
 /**
- * Initialize Cloud Database and establish real-time listeners across all devices
- * Boots immediately from local IndexedDB for zero latency, then syncs with Firebase Cloud
+ * Initialize Cloud Database and establish real-time listeners scoped by current authenticated role.
+ * Boots from local IndexedDB for zero latency, then syncs allowed stores with Firebase Cloud.
  */
-export async function initDB() {
-  if (isInitialized) return true;
+export async function initDB(storesOverride = null) {
+  const targetStores = (Array.isArray(storesOverride) && storesOverride.length > 0)
+    ? storesOverride
+    : getAllowedStoresForSession();
+  const storesToInit = targetStores.filter(s => CLOUD_STORES.includes(s) && !initializedStores.has(s));
 
-  // 1. Instant 0ms boot from local IndexedDB (works offline on phone/desktop)
+  if (storesToInit.length === 0) return true;
+
+  // 1. Instant boot from local IndexedDB (scoped to allowed stores)
   await Promise.all(
-    CLOUD_STORES.map(async (storeName) => {
+    storesToInit.map(async (storeName) => {
       try {
         const localItems = await loadFromLocalStore(storeName);
         if (localItems && localItems.length > 0) {
@@ -171,18 +308,22 @@ export async function initDB() {
 
   initFirebase();
 
-  // 2. Connect to Firebase Cloud and sync in background
+  // 2. Connect to Firebase Cloud and sync allowed stores
   await Promise.all(
-    CLOUD_STORES.map(async (storeName) => {
+    storesToInit.map(async (storeName) => {
       try {
         const items = await cloudGetAll(storeName);
+        cloudVerifiedStores.add(storeName);
         if (items && items.length > 0) {
           memoryCache.set(storeName, items);
           bulkSaveToLocalStore(storeName, items).catch(() => {});
+        } else if (!memoryCache.has(storeName)) {
+          memoryCache.set(storeName, []);
         }
 
         // Real-time listener: any device changes data -> all devices update immediately
         subscribeToStore(storeName, (updatedItems) => {
+          if (!isStoreAllowedForSession(storeName)) return;
           memoryCache.set(storeName, updatedItems);
           bulkSaveToLocalStore(storeName, updatedItems).catch(() => {});
           if (typeof window !== 'undefined') {
@@ -193,6 +334,7 @@ export async function initDB() {
             );
           }
         });
+        initializedStores.add(storeName);
       } catch (err) {
         console.warn(`Error loading cloud store ${storeName}:`, err);
         if (!memoryCache.has(storeName)) {
@@ -202,32 +344,72 @@ export async function initDB() {
     })
   );
 
-  // Auto-flush any pending offline queue if online
-  flushOfflineQueue().catch(() => {});
-
-  // Seed default catalog & project recipes if store is empty
-  const existingCatalog = memoryCache.get('catalog') || [];
-  if (existingCatalog.length === 0 && catalogData && catalogData.length > 0) {
-    cloudBulkSave('catalog', catalogData).catch(e => console.warn('Catalog cloud save:', e));
-    memoryCache.set('catalog', catalogData);
-    bulkSaveToLocalStore('catalog', catalogData).catch(() => {});
+  // Auto-flush any pending offline queue if online and authenticated
+  if (getSessionRole()) {
+    flushOfflineQueue().catch(() => {});
   }
 
-  const existingTemplates = memoryCache.get('projectTemplates') || [];
-  if (existingTemplates.length === 0 && defaultProjectRecipes && defaultProjectRecipes.length > 0) {
-    cloudBulkSave('projectTemplates', defaultProjectRecipes).catch(e => console.warn('Templates cloud save:', e));
-    memoryCache.set('projectTemplates', defaultProjectRecipes);
-    bulkSaveToLocalStore('projectTemplates', defaultProjectRecipes).catch(() => {});
+  // Seed default catalog & project recipes ONLY when cloud actually verified the store is empty
+  if (storesToInit.includes('catalog') && cloudVerifiedStores.has('catalog')) {
+    const existingCatalog = memoryCache.get('catalog') || [];
+    if (existingCatalog.length === 0 && catalogData && catalogData.length > 0) {
+      cloudBulkSave('catalog', catalogData).catch(e => console.warn('Catalog cloud save:', e));
+      memoryCache.set('catalog', catalogData);
+      bulkSaveToLocalStore('catalog', catalogData).catch(() => {});
+    }
   }
 
-  isInitialized = true;
+  if (storesToInit.includes('projectTemplates') && cloudVerifiedStores.has('projectTemplates')) {
+    const existingTemplates = memoryCache.get('projectTemplates') || [];
+    if (existingTemplates.length === 0 && defaultProjectRecipes && defaultProjectRecipes.length > 0) {
+      cloudBulkSave('projectTemplates', defaultProjectRecipes).catch(e => console.warn('Templates cloud save:', e));
+      memoryCache.set('projectTemplates', defaultProjectRecipes);
+      bulkSaveToLocalStore('projectTemplates', defaultProjectRecipes).catch(() => {});
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Wipe confidential cached data and active Firebase subscriptions when signing out
+ */
+export async function clearSensitiveSessionData() {
+  unsubscribeAllStores();
+  const sensitiveStores = CLOUD_STORES.filter(s => s !== 'teamMembers');
+  for (const storeName of sensitiveStores) {
+    memoryCache.delete(storeName);
+    initializedStores.delete(storeName);
+    cloudVerifiedStores.delete(storeName);
+    try {
+      const db = await getLocalDB();
+      if (db.objectStoreNames.contains(storeName)) {
+        await db.clear(storeName);
+      }
+    } catch {
+      // ignore IndexedDB clear error
+    }
+  }
+}
+
+async function ensureStoreReady(storeName, writeOperation = false) {
+  if (!isStoreAllowedForSession(storeName)) {
+    if (writeOperation) {
+      throw new Error(`Unauthorized access to store "${storeName}"`);
+    }
+    return false;
+  }
+  if (!initializedStores.has(storeName)) {
+    await initDB([storeName]);
+  }
   return true;
 }
 
 // === Generic Cloud CRUD Operations ===
 
 export async function getAll(storeName) {
-  if (!isInitialized) await initDB();
+  const allowed = await ensureStoreReady(storeName, false);
+  if (!allowed) return [];
 
   if (memoryCache.has(storeName)) {
     return JSON.parse(JSON.stringify(memoryCache.get(storeName)));
@@ -239,33 +421,36 @@ export async function getAll(storeName) {
 }
 
 export async function getById(storeName, id) {
-  if (!isInitialized) await initDB();
+  const allowed = await ensureStoreReady(storeName, false);
+  if (!allowed || id === undefined || id === null || id === '') return null;
 
-  const numId = parseInt(id, 10);
   const items = memoryCache.get(storeName) || [];
-  const found = items.find(i => i.id === numId || i.id === id || String(i.id) === String(id));
+  const found = items.find(i => idsEqual(i.id, id));
   if (found) return JSON.parse(JSON.stringify(found));
 
   return cloudGetById(storeName, id);
 }
 
 export async function add(storeName, data) {
-  if (!isInitialized) await initDB();
+  await ensureStoreReady(storeName, true);
 
   const items = memoryCache.get(storeName) || [];
-  
-  // Safe monotonic ID calculation (collision-proof across devices)
-  let maxId = 0;
-  for (const item of items) {
-    const n = parseInt(item.id, 10);
-    if (!isNaN(n) && n > maxId) maxId = n;
-  }
-  let newId = maxId + 1;
-  while (items.some(i => String(i.id) === String(newId))) {
-    newId++;
+
+  // Collision-resistant internal ID for new records across offline/multi-device clients,
+  // while preserving explicit non-colliding IDs (e.g. legacy integers or named recipe IDs).
+  let newId = (data.id !== undefined && data.id !== null && data.id !== '')
+    ? normalizeId(data.id)
+    : generateUniqueId(storeName);
+
+  while (items.some(i => idsEqual(i.id, newId))) {
+    newId = generateUniqueId(storeName);
   }
 
+  const nextDisplay = getNextDisplayId(items);
   data.id = newId;
+  if (data.displayId === undefined || data.displayId === null || data.displayId === '') {
+    data.displayId = typeof newId === 'number' ? newId : nextDisplay;
+  }
   data.uid = data.uid || `${storeName}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   data.createdAt = data.createdAt || new Date().toISOString();
   data.updatedAt = new Date().toISOString();
@@ -287,13 +472,13 @@ export async function add(storeName, data) {
 }
 
 export async function update(storeName, data) {
-  if (!isInitialized) await initDB();
+  await ensureStoreReady(storeName, true);
 
   data.updatedAt = new Date().toISOString();
 
   // Update in-memory cache and IndexedDB immediately
   const items = memoryCache.get(storeName) || [];
-  const idx = items.findIndex(i => String(i.id) === String(data.id));
+  const idx = items.findIndex(i => idsEqual(i.id, data.id));
   if (idx !== -1) {
     items[idx] = data;
   } else {
@@ -313,20 +498,143 @@ export async function update(storeName, data) {
   return data.id;
 }
 
+async function collectAndUnlinkRelatedRecords(storeName, targetRecord) {
+  const relatedRestores = [];
+  const targetId = targetRecord.id;
+
+  if (storeName === 'projectOrders') {
+    if (isStoreAllowedForSession('materialOrders')) {
+      const mats = await getAll('materialOrders');
+      for (const m of mats) {
+        if (idsEqual(m.linkedProjectId, targetId)) {
+          relatedRestores.push({
+            storeName: 'materialOrders',
+            id: m.id,
+            prev: { linkedProjectId: m.linkedProjectId }
+          });
+          m.linkedProjectId = null;
+          await update('materialOrders', m);
+        }
+      }
+    }
+    if (isStoreAllowedForSession('workTasks')) {
+      const tasks = await getAll('workTasks');
+      for (const t of tasks) {
+        if (idsEqual(t.projectId, targetId)) {
+          relatedRestores.push({ storeName: 'workTasks', id: t.id, fullRestore: JSON.parse(JSON.stringify(t)) });
+          await deleteDirectWithoutTrash('workTasks', t.id);
+        }
+      }
+    }
+  } else if (storeName === 'materialOrders') {
+    if (isStoreAllowedForSession('projectOrders')) {
+      const projects = await getAll('projectOrders');
+      for (const p of projects) {
+        if (idsEqual(p.materialOrderId, targetId)) {
+          relatedRestores.push({
+            storeName: 'projectOrders',
+            id: p.id,
+            prev: {
+              materialOrderId: p.materialOrderId,
+              batchId: p.batchId || '',
+              lotListNumber: p.lotListNumber ?? null
+            }
+          });
+          p.materialOrderId = null;
+          await update('projectOrders', p);
+        }
+      }
+    }
+  } else if (storeName === 'assignmentOrders') {
+    if (isStoreAllowedForSession('workTasks')) {
+      const tasks = await getAll('workTasks');
+      for (const t of tasks) {
+        if (idsEqual(t.assignmentId, targetId)) {
+          relatedRestores.push({ storeName: 'workTasks', id: t.id, fullRestore: JSON.parse(JSON.stringify(t)) });
+          await deleteDirectWithoutTrash('workTasks', t.id);
+        }
+      }
+    }
+  } else if (storeName === 'porterBatches') {
+    const lotId = targetRecord.lotId;
+    if (lotId && isStoreAllowedForSession('materialOrders')) {
+      const mats = await getAll('materialOrders');
+      for (const m of mats) {
+        if (m.batchId === lotId || m.lotId === lotId) {
+          relatedRestores.push({
+            storeName: 'materialOrders',
+            id: m.id,
+            prev: {
+              batchId: m.batchId,
+              lotId: m.lotId,
+              lotListNumber: m.lotListNumber ?? null,
+              porterCharge: m.porterCharge ?? 0,
+              netProfit: m.netProfit ?? 0
+            }
+          });
+          m.batchId = '';
+          m.lotId = '';
+          m.lotListNumber = null;
+          m.porterCharge = 0;
+          if (m.orderType !== 'Project Order' && !m.linkedProjectId) {
+            m.netProfit = round2((parseFloat(m.totalPrice) || 0) - (parseFloat(m.wholesaleTotal) || 0));
+          }
+          await update('materialOrders', m);
+        }
+      }
+    }
+    if (lotId && isStoreAllowedForSession('projectOrders')) {
+      const projects = await getAll('projectOrders');
+      for (const p of projects) {
+        if (p.batchId === lotId) {
+          relatedRestores.push({
+            storeName: 'projectOrders',
+            id: p.id,
+            prev: {
+              batchId: p.batchId,
+              lotListNumber: p.lotListNumber ?? null
+            }
+          });
+          p.batchId = '';
+          p.lotListNumber = null;
+          await update('projectOrders', p);
+        }
+      }
+    }
+  }
+
+  return relatedRestores;
+}
+
+async function deleteDirectWithoutTrash(storeName, id) {
+  const items = memoryCache.get(storeName) || [];
+  memoryCache.set(storeName, items.filter(i => !idsEqual(i.id, id)));
+  await deleteFromLocalStore(storeName, id);
+  try {
+    await cloudDelete(storeName, id);
+  } catch (err) {
+    await queueOfflineAction('delete', storeName, { id });
+  }
+}
+
 export async function remove(storeName, id) {
-  if (!isInitialized) await initDB();
+  await ensureStoreReady(storeName, true);
 
   const items = memoryCache.get(storeName) || [];
-  const found = items.find(i => String(i.id) === String(id));
+  const found = items.find(i => idsEqual(i.id, id));
+  const targetKey = found ? found.id : normalizeId(id);
   let trashRecordId = null;
 
-  // Save to local trash store for 1-click Undo recovery
+  // Snapshot record + linked references BEFORE deleting for atomic 1-click Undo
   if (found) {
+    const foundSnapshot = JSON.parse(JSON.stringify(found));
+    const relatedRestores = await collectAndUnlinkRelatedRecords(storeName, foundSnapshot);
     try {
       const db = await getLocalDB();
       trashRecordId = await db.add('_trash', {
         storeName,
-        item: JSON.parse(JSON.stringify(found)),
+        item: foundSnapshot,
+        relatedRestores,
         deletedAt: new Date().toISOString()
       });
     } catch (e) {
@@ -334,27 +642,46 @@ export async function remove(storeName, id) {
     }
   }
 
-  // Update in-memory cache and IndexedDB
-  const filtered = items.filter(i => String(i.id) !== String(id));
+  // Refresh items slice after unlinking (in case unlinking touched same store) and remove target
+  const currentItems = memoryCache.get(storeName) || [];
+  const filtered = currentItems.filter(i => !idsEqual(i.id, targetKey));
   memoryCache.set(storeName, filtered);
-  await deleteFromLocalStore(storeName, id);
+  await deleteFromLocalStore(storeName, targetKey);
 
   // Delete directly from Firebase Cloud
   try {
-    await cloudDelete(storeName, id);
+    await cloudDelete(storeName, targetKey);
   } catch (err) {
-    console.warn(`Cloud delete failed for ${storeName}/${id}, queued locally:`, err);
-    await queueOfflineAction('delete', storeName, { id });
+    console.warn(`Cloud delete failed for ${storeName}/${targetKey}, queued locally:`, err);
+    await queueOfflineAction('delete', storeName, { id: targetKey });
+  }
+
+  if (storeName === 'materialOrders' && found?.batchId) {
+    await syncPorterBatchAllocation(found.batchId);
   }
 
   return { success: true, trashRecordId };
 }
 
 export async function clearStore(storeName) {
-  if (!isInitialized) await initDB();
+  await ensureStoreReady(storeName, true);
 
   await cloudClear(storeName);
   memoryCache.set(storeName, []);
+  try {
+    const db = await getLocalDB();
+    if (db.objectStoreNames.contains(storeName)) {
+      await db.clear(storeName);
+    }
+    const queue = await db.getAll('_syncQueue');
+    for (const entry of queue) {
+      if (entry.storeName === storeName) {
+        await db.delete('_syncQueue', entry.queueId);
+      }
+    }
+  } catch (e) {
+    console.warn(`Local IndexedDB clear error (${storeName}):`, e);
+  }
   return true;
 }
 
@@ -364,29 +691,56 @@ export async function count(storeName) {
 }
 
 export async function bulkAdd(storeName, items) {
-  if (!isInitialized) await initDB();
+  await ensureStoreReady(storeName, true);
   if (!items || !items.length) return 0;
 
   const existing = memoryCache.get(storeName) || [];
-  let maxId = 0;
-  for (const item of existing) {
-    const n = parseInt(item.id, 10);
-    if (!isNaN(n) && n > maxId) maxId = n;
-  }
-
-  const now = new Date().toISOString();
-  const prepared = items.map((item, index) => {
-    const clean = { ...item };
-    if (clean.id === undefined || clean.id === null) {
-      clean.id = maxId + index + 1;
+  const mergedMap = new Map();
+  existing.forEach(item => {
+    if (item && item.id !== undefined && item.id !== null) {
+      mergedMap.set(String(item.id), item);
     }
+  });
+
+  let nextDisplay = getNextDisplayId(existing);
+  const now = new Date().toISOString();
+
+  const prepared = items.map((item) => {
+    const clean = { ...item };
+    if (clean.id === undefined || clean.id === null || clean.id === '') {
+      let generated = generateUniqueId(storeName);
+      while (mergedMap.has(String(generated))) {
+        generated = generateUniqueId(storeName);
+      }
+      clean.id = generated;
+    } else {
+      clean.id = normalizeId(clean.id);
+    }
+
+    if (clean.displayId === undefined || clean.displayId === null || clean.displayId === '') {
+      clean.displayId = typeof clean.id === 'number' ? clean.id : nextDisplay++;
+    }
+    clean.uid = clean.uid || `${storeName}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     clean.createdAt = clean.createdAt || now;
-    clean.updatedAt = clean.updatedAt || now;
+    clean.updatedAt = now;
+
+    mergedMap.set(String(clean.id), clean);
     return clean;
   });
 
-  await cloudBulkSave(storeName, prepared);
-  memoryCache.set(storeName, [...existing, ...prepared]);
+  const mergedList = Array.from(mergedMap.values());
+  memoryCache.set(storeName, mergedList);
+  await bulkSaveToLocalStore(storeName, prepared);
+
+  try {
+    await cloudBulkSave(storeName, prepared);
+  } catch (err) {
+    console.warn(`Cloud bulk save failed for ${storeName}, queueing ${prepared.length} items locally:`, err);
+    for (const entry of prepared) {
+      await queueOfflineAction('save', storeName, entry);
+    }
+  }
+
   return prepared.length;
 }
 
@@ -474,14 +828,30 @@ export async function getProjectStats() {
 }
 
 export async function getMaterialStats() {
-  const orders = await getAll('materialOrders');
+  const [orders, projectOrders] = await Promise.all([
+    getAll('materialOrders'),
+    isStoreAllowedForSession('projectOrders') ? getAll('projectOrders') : Promise.resolve([])
+  ]);
 
   const totalOrders = orders.length;
 
+  // Non-mutating read-time reconciliation: identify project procurement tickets even if
+  // historical records lacked orderType='Project Order' or linkedProjectId (#25, #27, #28)
+  const linkedMaterialIdSet = new Set(
+    projectOrders
+      .map(p => p.materialOrderId)
+      .filter(id => id !== undefined && id !== null && id !== '')
+      .map(id => String(id))
+  );
+
+  const isProcurementOrder = (o) =>
+    o.orderType === 'Project Order' ||
+    Boolean(o.linkedProjectId) ||
+    linkedMaterialIdSet.has(String(o.id));
+
   // Separate Direct Component Sales (Stream B) from Project Procurement Tickets (Stream A)
-  // Project Procurement tickets are internal sourcing tickets billed under Project Orders.
-  const directSales = orders.filter(o => o.orderType !== 'Project Order' && !o.linkedProjectId);
-  const projectProcurements = orders.filter(o => o.orderType === 'Project Order' || o.linkedProjectId);
+  const directSales = orders.filter(o => !isProcurementOrder(o));
+  const projectProcurements = orders.filter(o => isProcurementOrder(o));
 
   // Direct retail component sales: real customer revenue, received, pending, profit
   const totalRevenue = directSales.reduce((sum, o) => sum + (parseFloat(o.totalPrice) || 0), 0);
@@ -498,36 +868,64 @@ export async function getMaterialStats() {
     totalOrders,
     directSalesCount: directSales.length,
     projectProcurementCount: projectProcurements.length,
-    totalRevenue,        // Real customer revenue from direct component sales (zero double-counting)
-    totalReceived,       // Real customer receipts from direct component sales
-    totalPendingAmount,  // Real pending balance from direct component sales
-    totalWholesaleCost,  // Total wholesaler bill across all orders
-    totalPorterCost,     // Total porter delivery charges
-    projectWholesaleCost,// Wholesale cost specifically for ready-made projects
-    totalProfit: directProfit, // Direct component sales profit (project profits stay in Project Orders)
+    totalRevenue: round2(totalRevenue),              // Real customer revenue from direct component sales
+    totalReceived: round2(totalReceived),            // Real customer receipts from direct component sales
+    totalPendingAmount: round2(totalPendingAmount),  // Real pending balance from direct component sales
+    totalWholesaleCost: round2(totalWholesaleCost),  // Total wholesaler bill across all orders
+    totalPorterCost: round2(totalPorterCost),        // Total porter delivery charges
+    projectWholesaleCost: round2(projectWholesaleCost),
+    totalProfit: round2(directProfit),               // Direct component sales profit only
+    directSales,
     orders,
   };
 }
 
 export async function getDashboardStats() {
-  const [projectStats, materialStats] = await Promise.all([
+  const [projectStats, materialStats, assignmentStats, customers, staffExpenses] = await Promise.all([
     getProjectStats(),
     getMaterialStats(),
+    getAssignmentStats(),
+    getAll('customers'),
+    getAll('staffExpenses')
   ]);
 
-  const customerCount = (await getAll('customers')).length;
+  const customerCount = customers.length;
 
-  // Accurate Combined Financials:
-  // Combined Revenue = Total Project Fees + Direct Component Sales (NO DOUBLE COUNTING)
-  // Combined Profit  = Total Project Profit + Direct Component Profit (NO DOUBLE COUNTING)
-  // Combined Pending = Total Project Pending + Direct Component Pending (NO DOUBLE COUNTING)
+  const generalOverheadCost = round2(
+    staffExpenses
+      .filter(e => e.expenseType === 'general_overhead' && e.status === 'reimbursed')
+      .reduce((sum, e) => sum + (parseFloat(e.amount) || 0), 0)
+  );
+  const generalOverheadPending = round2(
+    staffExpenses
+      .filter(e => e.expenseType === 'general_overhead' && e.status !== 'reimbursed')
+      .reduce((sum, e) => sum + (parseFloat(e.amount) || 0), 0)
+  );
+
+  // Accurate Combined Financials across Projects, Direct Materials & Creative Assignments minus settled General Overhead:
   return {
     projectStats,
     materialStats,
+    assignmentStats,
     customerCount,
-    combinedProfit: projectStats.totalProfit + materialStats.totalProfit,
-    combinedRevenue: projectStats.totalOrderValue + materialStats.totalRevenue,
-    combinedPending: projectStats.totalPending + materialStats.totalPendingAmount,
+    generalOverheadCost,
+    generalOverheadPending,
+    combinedProfit: round2(
+      projectStats.totalProfit +
+      materialStats.totalProfit +
+      assignmentStats.totalProfit -
+      generalOverheadCost
+    ),
+    combinedRevenue: round2(
+      projectStats.totalOrderValue +
+      materialStats.totalRevenue +
+      assignmentStats.totalRevenue
+    ),
+    combinedPending: round2(
+      projectStats.totalPending +
+      materialStats.totalPendingAmount +
+      assignmentStats.totalPending
+    ),
     totalWholesaleCost: materialStats.totalWholesaleCost,
     totalPorterCost: materialStats.totalPorterCost,
   };
@@ -536,35 +934,33 @@ export async function getDashboardStats() {
 // === Export / Import Data ===
 
 export async function exportAllData() {
-  const [projectOrders, materialOrders, customers, invoices, porterBatches] = await Promise.all([
-    getAll('projectOrders'),
-    getAll('materialOrders'),
-    getAll('customers'),
-    getAll('invoices'),
-    getAll('porterBatches'),
-  ]);
+  const allowedStores = getAllowedStoresForSession().filter(s => CLOUD_STORES.includes(s));
+  const entries = await Promise.all(
+    allowedStores.map(async (storeName) => [storeName, await getAll(storeName)])
+  );
+
+  const data = Object.fromEntries(entries);
 
   return {
     exportDate: new Date().toISOString(),
-    version: 2,
-    data: {
-      projectOrders,
-      materialOrders,
-      customers,
-      invoices,
-      porterBatches,
-    },
+    version: 3,
+    stores: allowedStores,
+    data,
   };
 }
 
 export async function importData(jsonData) {
-  const counts = { projectOrders: 0, materialOrders: 0, customers: 0, invoices: 0, porterBatches: 0 };
+  const counts = Object.fromEntries(CLOUD_STORES.map(s => [s, 0]));
 
-  if (jsonData.data) {
-    for (const [storeName, items] of Object.entries(jsonData.data)) {
-      if (Array.isArray(items) && items.length > 0) {
-        counts[storeName] = await bulkAdd(storeName, items);
-      }
+  if (!jsonData || typeof jsonData.data !== 'object' || jsonData.data === null) {
+    return counts;
+  }
+
+  for (const [storeName, items] of Object.entries(jsonData.data)) {
+    if (!CLOUD_STORES.includes(storeName)) continue;
+    if (!isStoreAllowedForSession(storeName)) continue;
+    if (Array.isArray(items) && items.length > 0) {
+      counts[storeName] = await bulkAdd(storeName, items);
     }
   }
 
@@ -580,19 +976,33 @@ export async function getPorterBatches() {
 
 export async function syncPorterBatchAllocation(batchLotId) {
   const batches = await getAll('porterBatches');
-  const batch = batches.find(b => b.lotId === batchLotId);
-  if (!batch) return;
+  const targetKey = String(batchLotId || '').trim().toUpperCase();
+  const batch = batches.find(b => (b.lotId || '').trim().toUpperCase() === targetKey);
+  if (!batch) return null;
 
+  const canonicalLotId = batch.lotId;
   const allMaterials = await getAll('materialOrders');
-  const batchOrders = allMaterials.filter(m => m.batchId === batchLotId);
+  const batchOrders = allMaterials.filter(m =>
+    (m.batchId || '').trim().toUpperCase() === targetKey ||
+    (m.lotId || '').trim().toUpperCase() === targetKey
+  );
+
+  // Track highest already-assigned list number to assign missing ones without collisions
+  let maxListNum = 0;
+  for (const ord of batchOrders) {
+    const n = parseInt(ord.lotListNumber, 10);
+    if (!isNaN(n) && n > maxListNum) maxListNum = n;
+  }
 
   const ordersCount = batchOrders.length;
   let deliveryCostPerOrder = 0;
+  const allocationMode = batch.allocationMode || 'Equal Split';
+  const totalPorterCharge = parseFloat(batch.totalPorterCharge) || 0;
 
-  if (batch.allocationMode === 'Equal Split' && ordersCount > 0) {
-    deliveryCostPerOrder = parseFloat((batch.totalPorterCharge / ordersCount).toFixed(2));
-  } else if (batch.allocationMode === 'Single Payer / Custom') {
-    deliveryCostPerOrder = batch.deliveryCostPerOrder || 0;
+  if (allocationMode === 'Equal Split' && ordersCount > 0) {
+    deliveryCostPerOrder = parseFloat((totalPorterCharge / ordersCount).toFixed(2));
+  } else if (allocationMode === 'Single Payer / Custom') {
+    deliveryCostPerOrder = parseFloat(batch.deliveryCostPerOrder) || 0;
   }
 
   let totalWholesaleCost = 0;
@@ -600,35 +1010,40 @@ export async function syncPorterBatchAllocation(batchLotId) {
   for (let i = 0; i < batchOrders.length; i++) {
     const order = batchOrders[i];
     if (!order.lotListNumber) {
-      order.lotListNumber = i + 1;
+      maxListNum += 1;
+      order.lotListNumber = maxListNum;
     }
+    order.batchId = canonicalLotId;
+    order.lotId = canonicalLotId;
     totalWholesaleCost += parseFloat(order.wholesaleTotal) || 0;
-    if (batch.allocationMode === 'Equal Split') {
-      order.porterCharge = deliveryCostPerOrder;
-      if (order.orderType !== 'Project Order' && !order.linkedProjectId) {
-        const unitPrice = parseFloat(order.totalPrice || order.unitPrice) || 0;
-        const wholesale = parseFloat(order.wholesaleTotal || order.wholesaleRate) || 0;
-        order.netProfit = parseFloat((unitPrice - wholesale - deliveryCostPerOrder).toFixed(2));
-      } else {
-        order.netProfit = 0;
-      }
-      await update('materialOrders', order);
 
-      // Sync batchId and list number to linked project
-      if (order.linkedProjectId) {
-        const proj = await getById('projectOrders', parseInt(order.linkedProjectId, 10));
-        if (proj) {
-          proj.batchId = batchLotId;
-          proj.lotListNumber = order.lotListNumber;
-          await update('projectOrders', proj);
-        }
+    if (allocationMode === 'Equal Split') {
+      order.porterCharge = deliveryCostPerOrder;
+    }
+    if (order.orderType !== 'Project Order' && !order.linkedProjectId) {
+      const unitPrice = parseFloat(order.totalPrice || order.unitPrice) || 0;
+      const wholesale = parseFloat(order.wholesaleTotal || order.wholesaleRate) || 0;
+      const porter = parseFloat(order.porterCharge) || 0;
+      order.netProfit = parseFloat((unitPrice - wholesale - porter).toFixed(2));
+    } else {
+      order.netProfit = 0;
+    }
+    await update('materialOrders', order);
+
+    // Sync batchId and list number to linked project regardless of allocation mode
+    if (order.linkedProjectId) {
+      const proj = await getById('projectOrders', order.linkedProjectId);
+      if (proj) {
+        proj.batchId = canonicalLotId;
+        proj.lotListNumber = order.lotListNumber;
+        await update('projectOrders', proj);
       }
     }
   }
 
   batch.ordersCount = ordersCount;
   batch.totalWholesaleCost = parseFloat(totalWholesaleCost.toFixed(2));
-  if (batch.allocationMode === 'Equal Split') {
+  if (allocationMode === 'Equal Split') {
     batch.deliveryCostPerOrder = deliveryCostPerOrder;
   }
 
@@ -637,8 +1052,8 @@ export async function syncPorterBatchAllocation(batchLotId) {
 }
 
 export async function linkProjectToMaterial(projectId, materialOrderId, miscExpenses = null) {
-  const project = await getById('projectOrders', parseInt(projectId));
-  const material = await getById('materialOrders', parseInt(materialOrderId));
+  const project = await getById('projectOrders', projectId);
+  const material = await getById('materialOrders', materialOrderId);
 
   if (!project || !material) return null;
 
@@ -670,8 +1085,10 @@ export async function resetProjectOrdersToSeed(seedOrders) {
   await clearStore('projectOrders');
   const items = JSON.parse(JSON.stringify(seedOrders));
   for (let i = 0; i < items.length; i++) {
-    items[i].id = items[i].id || (i + 1);
+    items[i].id = items[i].id ?? (i + 1);
+    items[i].displayId = items[i].displayId ?? items[i].id;
   }
+  await bulkSaveToLocalStore('projectOrders', items);
   await cloudBulkSave('projectOrders', items);
   memoryCache.set('projectOrders', items);
   return items.length;
@@ -681,8 +1098,10 @@ export async function resetMaterialOrdersToSeed(seedOrders) {
   await clearStore('materialOrders');
   const items = JSON.parse(JSON.stringify(seedOrders));
   for (let i = 0; i < items.length; i++) {
-    items[i].id = items[i].id || (i + 1);
+    items[i].id = items[i].id ?? (i + 1);
+    items[i].displayId = items[i].displayId ?? items[i].id;
   }
+  await bulkSaveToLocalStore('materialOrders', items);
   await cloudBulkSave('materialOrders', items);
   memoryCache.set('materialOrders', items);
   return items.length;
@@ -691,18 +1110,16 @@ export async function resetMaterialOrdersToSeed(seedOrders) {
 // === Project Recipes & Bill of Materials (BOM) ===
 
 export async function getProjectTemplates() {
-  if (!isInitialized) await initDB();
   const custom = await getAll('projectTemplates');
   if (custom && custom.length > 0) return custom;
   return defaultProjectRecipes;
 }
 
 export async function saveProjectTemplate(template) {
-  if (!isInitialized) await initDB();
   const templates = await getAll('projectTemplates');
   const existing = templates.find(t => 
     t.name.toLowerCase().trim() === template.name.toLowerCase().trim() ||
-    t.id === template.id
+    idsEqual(t.id, template.id)
   );
 
   if (existing) {
@@ -722,7 +1139,6 @@ export async function deleteProjectTemplate(templateId) {
 // === Component Catalog ===
 
 export async function getCatalog() {
-  if (!isInitialized) await initDB();
   const items = await getAll('catalog');
   if (items && items.length > 0) return items;
   return catalogData;
@@ -743,7 +1159,7 @@ export async function searchCatalog(query = '', limit = 25) {
 
 export async function autoCreateLinkedMaterialOrder(projectOrder, componentsList = []) {
   if (!projectOrder) return null;
-  if (!isInitialized) await initDB();
+  await ensureStoreReady('materialOrders', true);
 
   let formattedItems = '';
   if (Array.isArray(componentsList) && componentsList.length > 0) {
@@ -756,10 +1172,10 @@ export async function autoCreateLinkedMaterialOrder(projectOrder, componentsList
   let existingMaterial = null;
 
   if (projectOrder.materialOrderId) {
-    existingMaterial = allMaterials.find(m => String(m.id) === String(projectOrder.materialOrderId));
+    existingMaterial = allMaterials.find(m => idsEqual(m.id, projectOrder.materialOrderId));
   }
   if (!existingMaterial && projectOrder.id) {
-    existingMaterial = allMaterials.find(m => m.linkedProjectId === projectOrder.id);
+    existingMaterial = allMaterials.find(m => idsEqual(m.linkedProjectId, projectOrder.id));
   }
 
   const materialCost = parseFloat(projectOrder.materialCost) || 0;
@@ -776,7 +1192,7 @@ export async function autoCreateLinkedMaterialOrder(projectOrder, componentsList
     existingMaterial.balance = 0;
     existingMaterial.netProfit = 0;
     existingMaterial.contactNo = projectOrder.phone || existingMaterial.contactNo || '';
-    existingMaterial.notes = `Project #${projectOrder.id || ''}: ${projectOrder.projectName || ''}`;
+    existingMaterial.notes = `Project #${getDisplayId(projectOrder) || ''}: ${projectOrder.projectName || ''}`;
     existingMaterial.linkedProjectId = projectOrder.id;
     if (projectOrder.batchId) existingMaterial.batchId = projectOrder.batchId;
     if (projectOrder.lotListNumber) existingMaterial.lotListNumber = projectOrder.lotListNumber;
@@ -812,7 +1228,7 @@ export async function autoCreateLinkedMaterialOrder(projectOrder, componentsList
       wholesalerStatus: materialCost > 0 ? 'Received' : 'Pending',
       orderStatus: projectOrder.status === 'delivered' ? 'delivered' : 'pending',
       contactNo: projectOrder.phone || '',
-      notes: `Project #${projectOrder.id || 'New'}: ${projectOrder.projectName || ''}`,
+      notes: `Project #${getDisplayId(projectOrder) || 'New'}: ${projectOrder.projectName || ''}`,
       linkedProjectId: projectOrder.id || null
     };
 
@@ -833,8 +1249,6 @@ export async function autoCreateLinkedMaterialOrder(projectOrder, componentsList
 // === Consolidated Wholesaler Procurement Generator ===
 
 export async function getConsolidatedProcurement(filterMode = 'pending') {
-  if (!isInitialized) await initDB();
-
   const [materialOrders, catalog] = await Promise.all([
     getAll('materialOrders'),
     getCatalog()
@@ -949,93 +1363,128 @@ export async function getConsolidatedProcurement(filterMode = 'pending') {
   };
 }
 
-export async function batchOrdersIntoLot(orderIds, lotId, porterCharge = 0, wholesaler = 'Rajindra Electronics', allocationMode = 'Equal Split') {
+export async function batchOrdersIntoLot(
+  orderIds,
+  lotId,
+  porterCharge = null,
+  wholesaler = null,
+  allocationMode = null,
+  options = {}
+) {
   if (!orderIds || !orderIds.length || !lotId) return 0;
-  if (!isInitialized) await initDB();
+  await Promise.all([
+    ensureStoreReady('materialOrders', true),
+    ensureStoreReady('porterBatches', true)
+  ]);
 
-  const count = orderIds.length;
-  const totalPorter = parseFloat(porterCharge) || 0;
-  const costPerOrder = count > 0 ? parseFloat((totalPorter / count).toFixed(2)) : 0;
-  let totalWholesaleCost = 0;
+  const cleanLotId = String(lotId).trim();
+  const targetKey = cleanLotId.toUpperCase();
+  const [existingBatches, allMaterials] = await Promise.all([
+    getAll('porterBatches'),
+    getAll('materialOrders')
+  ]);
+
+  let batch = existingBatches.find(b => (b.lotId || '').trim().toUpperCase() === targetKey);
+  const canonicalLotId = batch ? batch.lotId : cleanLotId;
+  const isAppend = Boolean(options.appendMode || (batch && porterCharge === null));
+
+  // Preserve existing list numbers already inside this LOT so appended orders continue at maxList + 1
+  const existingLotOrders = allMaterials.filter(m =>
+    (m.batchId || '').trim().toUpperCase() === targetKey ||
+    (m.lotId || '').trim().toUpperCase() === targetKey
+  );
+  let maxListNum = 0;
+  for (const existingOrder of existingLotOrders) {
+    const n = parseInt(existingOrder.lotListNumber, 10);
+    if (!isNaN(n) && n > maxListNum) maxListNum = n;
+  }
+  if (maxListNum === 0 && existingLotOrders.length > 0) {
+    maxListNum = existingLotOrders.length;
+  }
+
+  const resolvedWholesaler = (wholesaler && String(wholesaler).trim() && (!isAppend || options.overrideWholesaler))
+    ? String(wholesaler).trim()
+    : (batch?.wholesaler || (wholesaler ? String(wholesaler).trim() : 'Rajindra Electronics'));
+
+  const resolvedMode = (allocationMode && (!isAppend || options.overrideAllocationMode))
+    ? allocationMode
+    : (batch?.allocationMode || allocationMode || 'Equal Split');
+
+  const resolvedPorter = (batch && !options.overridePorter && (isAppend || porterCharge === null))
+    ? (parseFloat(batch.totalPorterCharge) || 0)
+    : (parseFloat(porterCharge) || 0);
+
+  let touchedCount = 0;
 
   for (let i = 0; i < orderIds.length; i++) {
     const id = orderIds[i];
     const order = await getById('materialOrders', id);
-    if (order) {
-      const listNum = i + 1; // Numbered sequential list: List 1, List 2, List 3...
-      order.batchId = lotId;
-      order.lotId = lotId;
-      order.lotListNumber = listNum;
-      order.wholesaleStatus = 'received';
-      order.wholesalerStatus = 'Received';
-      order.wholesaler = wholesaler || order.wholesaler || 'Rajindra Electronics';
+    if (!order) continue;
 
-      if (allocationMode === 'Equal Split') {
-        order.porterCharge = costPerOrder;
-      }
+    const alreadyInThisLot =
+      (order.batchId || '').trim().toUpperCase() === targetKey ||
+      (order.lotId || '').trim().toUpperCase() === targetKey;
 
-      totalWholesaleCost += (parseFloat(order.wholesaleTotal) || 0);
+    const listNum = (alreadyInThisLot && order.lotListNumber)
+      ? parseInt(order.lotListNumber, 10)
+      : ++maxListNum;
 
-      // Direct component sales calculate profit; project procurement tickets keep profit in Project Orders
-      if (order.orderType !== 'Project Order' && !order.linkedProjectId) {
-        const total = parseFloat(order.totalPrice) || 0;
+    order.batchId = canonicalLotId;
+    order.lotId = canonicalLotId;
+    order.lotListNumber = listNum;
+    order.wholesaleStatus = 'received';
+    order.wholesalerStatus = 'Received';
+    order.wholesaler = resolvedWholesaler || order.wholesaler || 'Rajindra Electronics';
+
+    await update('materialOrders', order);
+    touchedCount++;
+
+    // If linked to a Project Order, update project order with batchId & lotListNumber
+    if (order.linkedProjectId) {
+      const proj = await getById('projectOrders', order.linkedProjectId);
+      if (proj) {
+        proj.batchId = canonicalLotId;
+        proj.lotListNumber = listNum;
         const wholesale = parseFloat(order.wholesaleTotal) || 0;
-        const porter = parseFloat(order.porterCharge) || 0;
-        order.netProfit = parseFloat((total - wholesale - porter).toFixed(2));
-      } else {
-        order.netProfit = 0;
-      }
-
-      await update('materialOrders', order);
-
-      // If linked to a Project Order, update project order with batchId & lotListNumber
-      if (order.linkedProjectId) {
-        const proj = await getById('projectOrders', parseInt(order.linkedProjectId, 10));
-        if (proj) {
-          proj.batchId = lotId;
-          proj.lotListNumber = listNum;
-          // Sync wholesale parts cost into project order
-          const wholesale = parseFloat(order.wholesaleTotal) || 0;
-          if (wholesale > 0) {
-            proj.materialCost = wholesale;
-            const pay = parseFloat(proj.payment) || 0;
-            const misc = parseFloat(proj.miscExpenses) || 0;
-            proj.profit = parseFloat((pay - proj.materialCost - misc).toFixed(2));
-          }
-          await update('projectOrders', proj);
+        if (wholesale > 0) {
+          proj.materialCost = wholesale;
+          const pay = parseFloat(proj.payment) || 0;
+          const misc = parseFloat(proj.miscExpenses) || 0;
+          proj.profit = parseFloat((pay - proj.materialCost - misc).toFixed(2));
         }
+        await update('projectOrders', proj);
       }
     }
   }
 
-  // Create or update the porter batch record
-  const existingBatches = await getAll('porterBatches');
-  const batch = existingBatches.find(b => b.lotId === lotId);
   const now = new Date().toISOString().split('T')[0];
 
   if (!batch) {
     await add('porterBatches', {
-      lotId,
+      lotId: canonicalLotId,
       date: now,
-      wholesaler,
-      totalPorterCharge: totalPorter,
-      ordersCount: count,
-      deliveryCostPerOrder: costPerOrder,
+      wholesaler: resolvedWholesaler,
+      totalPorterCharge: resolvedPorter,
+      ordersCount: touchedCount,
+      deliveryCostPerOrder: touchedCount > 0 && resolvedMode === 'Equal Split'
+        ? parseFloat((resolvedPorter / touchedCount).toFixed(2))
+        : 0,
       deliveryStatus: 'Pending',
-      allocationMode: allocationMode || 'Equal Split',
-      totalWholesaleCost: parseFloat(totalWholesaleCost.toFixed(2)),
-      notes: `${lotId} - ${count} Consolidated Orders`
+      allocationMode: resolvedMode,
+      totalWholesaleCost: 0,
+      notes: `${canonicalLotId} - ${touchedCount} Consolidated Orders`
     });
   } else {
-    batch.totalPorterCharge = totalPorter;
-    batch.ordersCount = count;
-    batch.deliveryCostPerOrder = costPerOrder;
-    batch.totalWholesaleCost = parseFloat(totalWholesaleCost.toFixed(2));
-    batch.wholesaler = wholesaler;
+    batch.totalPorterCharge = resolvedPorter;
+    batch.wholesaler = resolvedWholesaler;
+    batch.allocationMode = resolvedMode;
     await update('porterBatches', batch);
   }
 
-  return count;
+  // Recompute ordersCount, totalWholesaleCost, Equal Split Porter charge & netProfit across ALL LOT members
+  await syncPorterBatchAllocation(canonicalLotId);
+
+  return touchedCount;
 }
 
 /**
@@ -1043,8 +1492,6 @@ export async function batchOrdersIntoLot(orderIds, lotId, porterCharge = 0, whol
  * Each order is mapped to List 1, List 2, List 3... with its customer, project, and component checklist
  */
 export async function getLotPacketData(lotId) {
-  if (!isInitialized) await initDB();
-
   const [batches, allMaterials, allProjects, catalog] = await Promise.all([
     getAll('porterBatches'),
     getAll('materialOrders'),
@@ -1179,8 +1626,7 @@ export async function getWorkTasks(filters = {}) {
   let tasks = await getAll('workTasks');
 
   if (filters.workerId) {
-    const wid = parseInt(filters.workerId, 10);
-    tasks = tasks.filter(t => t.assignedToId === wid);
+    tasks = tasks.filter(t => idsEqual(t.assignedToId, filters.workerId));
   }
 
   if (filters.status && filters.status !== 'all') {
@@ -1212,7 +1658,7 @@ export async function getWorkTasks(filters = {}) {
 export async function syncProjectTask(project) {
   if (!project) return null;
   const allTasks = await getAll('workTasks');
-  const existingTask = allTasks.find(t => t.projectId === project.id);
+  const existingTask = allTasks.find(t => idsEqual(t.projectId, project.id));
 
   // If unassigned and no existing task, nothing to do
   if (!project.assignedWorkerId && !existingTask) {
@@ -1220,7 +1666,7 @@ export async function syncProjectTask(project) {
   }
 
   const teamMembers = await getAll('teamMembers');
-  const worker = teamMembers.find(m => m.id === parseInt(project.assignedWorkerId, 10));
+  const worker = teamMembers.find(m => idsEqual(m.id, project.assignedWorkerId));
 
   if (existingTask) {
     if (!project.assignedWorkerId) {
@@ -1231,21 +1677,23 @@ export async function syncProjectTask(project) {
       existingTask.assignedToId = worker ? worker.id : null;
       existingTask.assignedToName = worker ? worker.name : 'Unknown';
     }
-    existingTask.title = project.projectName || `Project #${project.id}`;
+    existingTask.title = project.projectName || `Project #${getDisplayId(project)}`;
     existingTask.projectName = project.projectName || '';
     existingTask.type = project.workType || 'Hardware & IoT';
     existingTask.priority = project.workPriority || 'standard';
     existingTask.dueDate = project.workerDeadline || project.deadline || '';
-    existingTask.description = project.requirements || project.specs || '';
+    existingTask.description = project.requirements || project.specs || project.materialItem || '';
     existingTask.adminNotes = project.workerBrief || '';
-    existingTask.referenceLinks = project.workerReferenceLinks ? [project.workerReferenceLinks] : (existingTask.referenceLinks || []);
+    if ('workerReferenceLinks' in project) {
+      existingTask.referenceLinks = project.workerReferenceLinks ? [project.workerReferenceLinks] : [];
+    }
     existingTask.updatedAt = new Date().toISOString();
     await update('workTasks', existingTask);
     return existingTask;
   } else if (project.assignedWorkerId) {
     // Create new task
     const newTask = {
-      title: project.projectName || `Project #${project.id}`,
+      title: project.projectName || `Project #${getDisplayId(project)}`,
       projectName: project.projectName || '',
       projectId: project.id,
       assignedToId: worker ? worker.id : null,
@@ -1255,7 +1703,7 @@ export async function syncProjectTask(project) {
       priority: project.workPriority || 'standard',
       status: 'assigned', // assigned, in_progress, review, completed
       dueDate: project.workerDeadline || project.deadline || '',
-      description: project.requirements || project.specs || '',
+      description: project.requirements || project.specs || project.materialItem || '',
       adminNotes: project.workerBrief || '',
       referenceLinks: project.workerReferenceLinks ? [project.workerReferenceLinks] : [],
       deliverableLink: '',
@@ -1283,12 +1731,21 @@ export async function updateTaskStatus(taskId, status, deliverableLink = '', wor
 
   await update('workTasks', task);
 
-  // If approved and linked to project, update project status
-  if (status === 'completed' && task.projectId) {
+  // If approved/completed and linked to a project order, sync project.status cleanly
+  if (status === 'completed' && task.projectId && isStoreAllowedForSession('projectOrders')) {
     const project = await getById('projectOrders', task.projectId);
-    if (project && project.orderStatus !== 'delivered') {
-      project.orderStatus = 'completed';
+    if (project && String(project.status || '').toLowerCase() !== 'delivered') {
+      project.status = 'completed';
       await update('projectOrders', project);
+    }
+  }
+
+  // If approved/completed and linked to a creative/assignment order, sync assignment.status cleanly
+  if (status === 'completed' && task.assignmentId && isStoreAllowedForSession('assignmentOrders')) {
+    const assignment = await getById('assignmentOrders', task.assignmentId);
+    if (assignment && String(assignment.status || '').toLowerCase() !== 'delivered') {
+      assignment.status = 'completed';
+      await update('assignmentOrders', assignment);
     }
   }
 
@@ -1360,9 +1817,13 @@ export async function getAssignmentStats() {
   orders.forEach(o => {
     const price = parseFloat(o.totalPrice) || 0;
     const rec = parseFloat(o.received) || 0;
-    const pend = parseFloat(o.balance) || (price - rec);
+    const pend = (o.balance !== undefined && o.balance !== null && o.balance !== '')
+      ? parseFloat(o.balance)
+      : (price - rec);
     const cost = parseFloat(o.outOfPocketCost) || 0;
-    const prof = parseFloat(o.netProfit) || (price - cost);
+    const prof = (o.netProfit !== undefined && o.netProfit !== null && o.netProfit !== '')
+      ? parseFloat(o.netProfit)
+      : (price - cost);
 
     totalRevenue += price;
     totalReceived += rec;
@@ -1380,7 +1841,8 @@ export async function getAssignmentStats() {
     totalReceived: parseFloat(totalReceived.toFixed(2)),
     totalPending: parseFloat(totalPending.toFixed(2)),
     totalOutOfPocket: parseFloat(totalOutOfPocket.toFixed(2)),
-    totalProfit: parseFloat(totalProfit.toFixed(2))
+    totalProfit: parseFloat(totalProfit.toFixed(2)),
+    orders,
   };
 }
 
@@ -1390,14 +1852,14 @@ export async function getAssignmentStats() {
 export async function syncAssignmentTask(assignment) {
   if (!assignment) return null;
   const allTasks = await getAll('workTasks');
-  const existingTask = allTasks.find(t => t.assignmentId === assignment.id);
+  const existingTask = allTasks.find(t => idsEqual(t.assignmentId, assignment.id));
 
   if (!assignment.assignedWorkerId && !existingTask) {
     return null;
   }
 
   const teamMembers = await getAll('teamMembers');
-  const worker = teamMembers.find(m => m.id === parseInt(assignment.assignedWorkerId, 10));
+  const worker = teamMembers.find(m => idsEqual(m.id, assignment.assignedWorkerId));
 
   if (existingTask) {
     if (!assignment.assignedWorkerId) {
@@ -1407,18 +1869,20 @@ export async function syncAssignmentTask(assignment) {
       existingTask.assignedToId = worker ? worker.id : null;
       existingTask.assignedToName = worker ? worker.name : 'Unknown';
     }
-    existingTask.title = assignment.title || `Assignment #${assignment.id}`;
+    existingTask.title = assignment.title || `Assignment #${getDisplayId(assignment)}`;
     existingTask.type = assignment.serviceCategory || 'Assignment / Report Writing';
     existingTask.priority = assignment.workerPriority || 'standard';
     existingTask.dueDate = assignment.workerDeadline || assignment.dueDate || '';
     existingTask.description = `${assignment.instructions || ''}\n\nFormat: ${assignment.paperType || 'Standard'} • Pages/Qty: ${assignment.pageCount || '—'} • Binding: ${assignment.bindingType || 'None'}`;
-    existingTask.referenceLinks = assignment.referenceLinks ? [assignment.referenceLinks] : (existingTask.referenceLinks || []);
+    if ('referenceLinks' in assignment) {
+      existingTask.referenceLinks = assignment.referenceLinks ? [assignment.referenceLinks] : [];
+    }
     existingTask.updatedAt = new Date().toISOString();
     await update('workTasks', existingTask);
     return existingTask;
   } else if (assignment.assignedWorkerId) {
     const newTask = {
-      title: assignment.title || `Assignment #${assignment.id}`,
+      title: assignment.title || `Assignment #${getDisplayId(assignment)}`,
       assignmentId: assignment.id,
       assignedToId: worker ? worker.id : null,
       assignedToName: worker ? worker.name : 'Unknown',
@@ -1449,8 +1913,7 @@ export async function getStaffExpenses(filters = {}) {
   let expenses = await getAll('staffExpenses');
 
   if (filters.workerId) {
-    const wid = parseInt(filters.workerId, 10);
-    expenses = expenses.filter(e => e.workerId === wid);
+    expenses = expenses.filter(e => idsEqual(e.workerId, filters.workerId));
   }
 
   if (filters.status && filters.status !== 'all') {
@@ -1458,8 +1921,7 @@ export async function getStaffExpenses(filters = {}) {
   }
 
   if (filters.projectId) {
-    const pid = parseInt(filters.projectId, 10);
-    expenses = expenses.filter(e => e.linkedProjectId === pid);
+    expenses = expenses.filter(e => idsEqual(e.linkedProjectId, filters.projectId));
   }
 
   return expenses.sort((a, b) => new Date(b.date || b.createdAt || 0) - new Date(a.date || a.createdAt || 0));
@@ -1468,8 +1930,7 @@ export async function getStaffExpenses(filters = {}) {
 export async function getExpenseStats(workerId = null) {
   let expenses = await getAll('staffExpenses');
   if (workerId) {
-    const wid = parseInt(workerId, 10);
-    expenses = expenses.filter(e => e.workerId === wid);
+    expenses = expenses.filter(e => idsEqual(e.workerId, workerId));
   }
 
   let totalAmount = 0;
@@ -1498,10 +1959,49 @@ export async function settleStaffExpense(expenseId) {
   const expense = await getById('staffExpenses', expenseId);
   if (!expense) throw new Error('Expense not found');
 
+  // Idempotent guard so clicking settle twice cannot double-deduct order profit
+  if (expense.status === 'reimbursed') {
+    return expense;
+  }
+
+  const amt = parseFloat(expense.amount) || 0;
   expense.status = 'reimbursed';
   expense.reimbursedAt = new Date().toISOString();
+
+  if (!expense.appliedToOrder && amt > 0) {
+    if (expense.linkedProjectId && isStoreAllowedForSession('projectOrders')) {
+      const proj = await getById('projectOrders', expense.linkedProjectId);
+      if (proj) {
+        proj.miscExpenses = round2((parseFloat(proj.miscExpenses) || 0) + amt);
+        const pay = parseFloat(proj.payment) || 0;
+        const mat = parseFloat(proj.materialCost) || 0;
+        proj.profit = round2(pay - mat - proj.miscExpenses);
+        await update('projectOrders', proj);
+        expense.appliedToOrder = true;
+      }
+    } else if (expense.linkedAssignmentId && isStoreAllowedForSession('assignmentOrders')) {
+      const asg = await getById('assignmentOrders', expense.linkedAssignmentId);
+      if (asg) {
+        asg.outOfPocketCost = round2((parseFloat(asg.outOfPocketCost) || 0) + amt);
+        const price = parseFloat(asg.totalPrice) || 0;
+        asg.netProfit = round2(price - asg.outOfPocketCost);
+        await update('assignmentOrders', asg);
+        expense.appliedToOrder = true;
+      }
+    }
+  }
+
   await update('staffExpenses', expense);
   return expense;
+}
+
+export function resetDbStateForTests() {
+  unsubscribeAllStores();
+  memoryCache.clear();
+  initializedStores.clear();
+  cloudVerifiedStores.clear();
+  localDbPromise = null;
+  flushOfflinePromise = null;
 }
 
 

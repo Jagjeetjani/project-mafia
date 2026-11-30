@@ -9,8 +9,10 @@ import {
 import {
   formatCurrency, formatDate, normalizeStatus, getStatusLabel,
   showToast, showConfirm, debounce, formatDateForInput,
-  sanitizePhoneForWhatsApp, getPaymentAging, showUndoToast
+  sanitizePhoneForWhatsApp, getPaymentAging, showUndoToast,
+  escapeHtml, sanitizeUrl, normalizeId, idsEqual, getDisplayId
 } from '../utils.js';
+import { isAdmin } from '../auth.js';
 
 let currentOrders = [];
 let currentPage = 1;
@@ -96,6 +98,7 @@ export function renderAssignments() {
 }
 
 export async function initAssignments() {
+  if (!isAdmin()) return;
   await loadAssignmentOrders();
   renderAssignmentStats();
   bindAssignmentEvents();
@@ -220,58 +223,58 @@ function renderAssignmentTable() {
     const aging = getPaymentAging({ balance, orderDate: order.orderDate || order.createdAt });
 
     return `
-      <tr data-id="${order.id}">
+      <tr data-id="${escapeHtml(order.id)}">
         <td class="cell-name">
-          <div style="font-weight:600;">${order.customerName || '—'}</div>
-          ${order.contactNo ? `<div style="font-size:0.75rem; color:var(--text-secondary);">${order.contactNo}</div>` : ''}
+          <div style="font-weight:600;">${escapeHtml(order.customerName || '—')}</div>
+          ${order.contactNo ? `<div style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(order.contactNo)}</div>` : ''}
         </td>
         <td>
-          <div style="font-weight:600; max-width:220px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${order.title}">
-            ${order.title || 'Untitled'}
+          <div style="font-weight:600; max-width:220px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${escapeHtml(order.title)}">
+            ${escapeHtml(order.title || 'Untitled')}
           </div>
         </td>
         <td>
-          <span class="badge badge-type" style="font-size:0.7rem;">${order.serviceCategory || 'Report'}</span>
+          <span class="badge badge-type" style="font-size:0.7rem;">${escapeHtml(order.serviceCategory || 'Report')}</span>
         </td>
         <td style="font-size:0.78rem;">
-          <div>${order.pageCount ? `<strong>${order.pageCount}</strong> pages/qty` : '—'}</div>
-          <div style="font-size:0.7rem; color:var(--text-tertiary);">${order.bindingType || ''} ${order.paperType ? '• ' + order.paperType : ''}</div>
+          <div>${order.pageCount ? `<strong>${escapeHtml(order.pageCount)}</strong> pages/qty` : '—'}</div>
+          <div style="font-size:0.7rem; color:var(--text-tertiary);">${escapeHtml(order.bindingType || '')} ${order.paperType ? '• ' + escapeHtml(order.paperType) : ''}</div>
         </td>
-        <td class="cell-secondary">${formatDate(order.dueDate)}</td>
-        <td class="cell-money">${formatCurrency(price)}</td>
-        <td class="cell-money positive">${formatCurrency(rec)}</td>
+        <td class="cell-secondary">${escapeHtml(formatDate(order.dueDate))}</td>
+        <td class="cell-money">${escapeHtml(formatCurrency(price))}</td>
+        <td class="cell-money positive">${escapeHtml(formatCurrency(rec))}</td>
         <td class="cell-money ${balance > 0 ? 'negative' : ''}">
-          <div>${formatCurrency(balance)}</div>
+          <div>${escapeHtml(formatCurrency(balance))}</div>
           ${aging ? `
             <div style="margin-top:2px;">
               <span style="font-size:0.65rem; padding:1px 5px; border-radius:4px; font-weight:700; background:${aging.level === 'critical' ? 'rgba(239,68,68,0.15)' : 'rgba(245,158,11,0.15)'}; color:${aging.level === 'critical' ? 'var(--text-danger)' : 'var(--text-warning)'};">
-                ${aging.label}
+                ${escapeHtml(aging.label)}
               </span>
             </div>
           ` : ''}
         </td>
-        <td class="cell-money">${formatCurrency(printCost)}</td>
-        <td class="cell-money ${profit >= 0 ? 'positive' : 'negative'}">${formatCurrency(profit)}</td>
+        <td class="cell-money">${escapeHtml(formatCurrency(printCost))}</td>
+        <td class="cell-money ${profit >= 0 ? 'positive' : 'negative'}">${escapeHtml(formatCurrency(profit))}</td>
         <td>
           ${order.assignedWorkerName ? `
             <span class="badge" style="font-size:0.68rem; background:rgba(139,92,246,0.12); color:var(--accent-purple); border:1px solid rgba(139,92,246,0.25);">
               <span class="material-icons-round" style="font-size:11px;">person</span>
-              <span>${order.assignedWorkerName}</span>
+              <span>${escapeHtml(order.assignedWorkerName)}</span>
             </span>
           ` : '<span style="font-size:0.7rem; color:var(--text-tertiary);">Unassigned</span>'}
         </td>
-        <td><span class="status-badge ${status}">${getStatusLabel(status)}</span></td>
+        <td><span class="status-badge ${escapeHtml(status)}">${escapeHtml(getStatusLabel(status))}</span></td>
         <td>
           <div class="row-actions">
             ${order.contactNo ? `
-              <button title="WhatsApp Customer" class="whatsapp-assignment" data-id="${order.id}" style="color:#25D366">
+              <button title="WhatsApp Customer" class="whatsapp-assignment" data-id="${escapeHtml(order.id)}" style="color:#25D366">
                 <span class="material-icons-round">chat</span>
               </button>
             ` : ''}
-            <button title="Edit" class="edit-assignment" data-id="${order.id}">
+            <button title="Edit" class="edit-assignment" data-id="${escapeHtml(order.id)}">
               <span class="material-icons-round">edit</span>
             </button>
-            <button title="Delete" class="delete delete-assignment" data-id="${order.id}">
+            <button title="Delete" class="delete delete-assignment" data-id="${escapeHtml(order.id)}">
               <span class="material-icons-round">delete</span>
             </button>
           </div>
@@ -348,33 +351,34 @@ function bindAssignmentEvents() {
     const whatsappBtn = e.target.closest('.whatsapp-assignment');
 
     if (whatsappBtn) {
-      const id = parseInt(whatsappBtn.dataset.id, 10);
-      const order = currentOrders.find(o => o.id === id);
+      const id = normalizeId(whatsappBtn.dataset.id);
+      const order = currentOrders.find(o => idsEqual(o.id, id));
       if (order) openAssignmentWhatsAppDialog(order);
       return;
     }
 
     if (editBtn) {
-      const id = parseInt(editBtn.dataset.id, 10);
-      const order = currentOrders.find(o => o.id === id);
+      const id = normalizeId(editBtn.dataset.id);
+      const order = currentOrders.find(o => idsEqual(o.id, id));
       if (order) openAssignmentModal(order);
       return;
     }
 
     if (deleteBtn) {
-      const id = parseInt(deleteBtn.dataset.id, 10);
-      const order = currentOrders.find(o => o.id === id);
-      const confirmed = await showConfirm('Delete Creative Order', `Are you sure you want to delete order #${id} (${order?.title || ''})?`);
+      const id = normalizeId(deleteBtn.dataset.id);
+      const order = currentOrders.find(o => idsEqual(o.id, id));
+      const dispId = order ? getDisplayId(order) : id;
+      const confirmed = await showConfirm('Delete Creative Order', `Are you sure you want to delete order #${dispId} (${order?.title || ''})?`);
       if (confirmed) {
         const res = await remove('assignmentOrders', id);
         showToast('Order deleted');
         await loadAssignmentOrders();
         renderAssignmentStats();
 
-        showUndoToast(`Deleted assignment #${id} (${order?.title || ''})`, async () => {
+        showUndoToast(`Deleted assignment #${dispId} (${order?.title || ''})`, async () => {
           if (res?.trashRecordId) {
             await restoreFromTrash(res.trashRecordId);
-            showToast(`Restored order #${id}!`, 'success');
+            showToast(`Restored order #${dispId}!`, 'success');
             await loadAssignmentOrders();
             renderAssignmentStats();
           }
@@ -400,17 +404,17 @@ function openAssignmentWhatsAppDialog(order) {
 
   container.innerHTML = `
     <div class="modal-header">
-      <h2><span class="material-icons-round" style="color:#25D366; vertical-align:middle;">chat</span> WhatsApp — ${order.customerName}</h2>
+      <h2><span class="material-icons-round" style="color:#25D366; vertical-align:middle;">chat</span> WhatsApp — ${escapeHtml(order.customerName)}</h2>
       <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
     </div>
     <div class="modal-body">
-      <p style="color:var(--text-secondary); margin-bottom:16px;">Send WhatsApp message to <strong>+${cleanPhone}</strong>:</p>
+      <p style="color:var(--text-secondary); margin-bottom:16px;">Send WhatsApp message to <strong>+${escapeHtml(cleanPhone)}</strong>:</p>
       
       <div style="display:flex; flex-direction:column; gap:12px;">
         <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
           <strong style="color:var(--accent-green); display:block; margin-bottom:6px;">Option 1: Order Ready & Bound</strong>
-          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${msgReady}"</p>
-          <a href="https://wa.me/${cleanPhone}?text=${encodeURIComponent(msgReady)}" target="_blank" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
+          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReady)}"</p>
+          <a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReady)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
             <span class="material-icons-round">send</span>
             <span>Send Order Ready</span>
           </a>
@@ -418,9 +422,9 @@ function openAssignmentWhatsAppDialog(order) {
 
         ${balance > 0 ? `
           <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
-            <strong style="color:var(--text-warning); display:block; margin-bottom:6px;">Option 2: Payment Reminder (${formatCurrency(balance)})</strong>
-            <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${msgReminder}"</p>
-            <a href="https://wa.me/${cleanPhone}?text=${encodeURIComponent(msgReminder)}" target="_blank" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
+            <strong style="color:var(--text-warning); display:block; margin-bottom:6px;">Option 2: Payment Reminder (${escapeHtml(formatCurrency(balance))})</strong>
+            <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReminder)}"</p>
+            <a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReminder)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
               <span class="material-icons-round">send</span>
               <span>Send Payment Reminder</span>
             </a>
@@ -439,6 +443,10 @@ function openAssignmentWhatsAppDialog(order) {
  * Add / Edit Modal for Assignment & Creative Orders
  */
 export async function openAssignmentModal(order = null) {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const isEdit = !!order;
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
@@ -456,17 +464,17 @@ export async function openAssignmentModal(order = null) {
         <div class="form-grid">
           <div class="form-group">
             <label class="form-label">Customer Name *</label>
-            <input class="form-input" type="text" name="customerName" value="${order?.customerName || ''}" placeholder="Student / Client Name" required />
+            <input class="form-input" type="text" name="customerName" value="${escapeHtml(order?.customerName || '')}" placeholder="Student / Client Name" required />
           </div>
 
           <div class="form-group">
             <label class="form-label">Phone / WhatsApp *</label>
-            <input class="form-input" type="text" name="contactNo" value="${order?.contactNo || ''}" placeholder="10-digit mobile" required />
+            <input class="form-input" type="text" name="contactNo" value="${escapeHtml(order?.contactNo || '')}" placeholder="10-digit mobile" required />
           </div>
 
           <div class="form-group full-width">
             <label class="form-label">Order Title / Topic *</label>
-            <input class="form-input" type="text" name="title" value="${order?.title || ''}" placeholder="e.g. Embedded Systems Lab Report 4th Sem or Smart City Poster A2" required />
+            <input class="form-input" type="text" name="title" value="${escapeHtml(order?.title || '')}" placeholder="e.g. Embedded Systems Lab Report 4th Sem or Smart City Poster A2" required />
           </div>
 
           <div class="form-group">
@@ -483,7 +491,7 @@ export async function openAssignmentModal(order = null) {
 
           <div class="form-group">
             <label class="form-label">Page Count / Quantity</label>
-            <input class="form-input" type="text" name="pageCount" value="${order?.pageCount || ''}" placeholder="e.g. 35 Pages, 2 Copies" />
+            <input class="form-input" type="text" name="pageCount" value="${escapeHtml(order?.pageCount || '')}" placeholder="e.g. 35 Pages, 2 Copies" />
           </div>
 
           <div class="form-group">
@@ -552,8 +560,8 @@ export async function openAssignmentModal(order = null) {
                 <select class="form-select" name="assignedWorkerId">
                   <option value="">— Unassigned (Admin or Self) —</option>
                   ${teamMembers.map(m => `
-                    <option value="${m.id}" ${order?.assignedWorkerId === m.id ? 'selected' : ''}>
-                      ${m.name} (${m.specialty || m.role})
+                    <option value="${escapeHtml(m.id)}" ${idsEqual(order?.assignedWorkerId, m.id) ? 'selected' : ''}>
+                      ${escapeHtml(m.name)} (${escapeHtml(m.specialty || m.role)})
                     </option>
                   `).join('')}
                 </select>
@@ -561,7 +569,7 @@ export async function openAssignmentModal(order = null) {
 
               <div>
                 <label class="form-label">Worker Internal Deadline</label>
-                <input class="form-input" type="date" name="workerDeadline" value="${formatDateForInput(order?.workerDeadline || order?.dueDate)}" />
+                <input class="form-input" type="date" name="workerDeadline" value="${escapeHtml(formatDateForInput(order?.workerDeadline || order?.dueDate))}" />
               </div>
 
               <div>
@@ -576,12 +584,12 @@ export async function openAssignmentModal(order = null) {
 
             <div style="margin-top:12px;">
               <label class="form-label">Reference Prompt / Syllabus / Drive Link</label>
-              <input class="form-input" type="url" name="referenceLinks" value="${order?.referenceLinks || ''}" placeholder="https://drive.google.com/... or assignment prompt link" />
+              <input class="form-input" type="url" name="referenceLinks" value="${escapeHtml(order?.referenceLinks || '')}" placeholder="https://drive.google.com/... or assignment prompt link" />
             </div>
 
             <div style="margin-top:12px;">
               <label class="form-label">Writer Instructions & Formatting Guidelines (Zero Financials)</label>
-              <textarea class="form-input" name="instructions" rows="2" placeholder="e.g. Include 4 references, IEEE format, times new roman 12pt, 1.5 line spacing...">${order?.instructions || ''}</textarea>
+              <textarea class="form-input" name="instructions" rows="2" placeholder="e.g. Include 4 references, IEEE format, times new roman 12pt, 1.5 line spacing...">${escapeHtml(order?.instructions || '')}</textarea>
             </div>
           </div>
         </div>
@@ -611,21 +619,31 @@ export async function openAssignmentModal(order = null) {
     const rec = parseFloat(data.received) || 0;
     const cost = parseFloat(data.outOfPocketCost) || 0;
 
+    if (data.referenceLinks && data.referenceLinks.trim()) {
+      const safeRef = sanitizeUrl(data.referenceLinks);
+      if (!safeRef) {
+        showToast('Reference link must be a valid http:// or https:// URL', 'error');
+        return;
+      }
+      data.referenceLinks = safeRef;
+    }
+
     data.totalPrice = price;
     data.received = rec;
     data.outOfPocketCost = cost;
     data.balance = price - rec;
     data.netProfit = price - cost;
 
-    const workerId = data.assignedWorkerId ? parseInt(data.assignedWorkerId, 10) : null;
-    const assignedWorker = teamMembers.find(m => m.id === workerId);
-    data.assignedWorkerId = workerId;
+    const workerId = data.assignedWorkerId ? normalizeId(data.assignedWorkerId) : null;
+    const assignedWorker = teamMembers.find(m => idsEqual(m.id, workerId));
+    data.assignedWorkerId = assignedWorker ? assignedWorker.id : workerId;
     data.assignedWorkerName = assignedWorker ? assignedWorker.name : '';
 
     try {
       let savedId;
       if (isEdit) {
         data.id = order.id;
+        if (order.displayId !== undefined) data.displayId = order.displayId;
         data.createdAt = order.createdAt;
         data.orderDate = order.orderDate || new Date().toISOString().split('T')[0];
         await update('assignmentOrders', data);

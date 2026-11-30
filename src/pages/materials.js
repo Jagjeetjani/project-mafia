@@ -11,8 +11,10 @@ import { seedMaterialOrders } from '../seedData.js';
 import {
   formatCurrency, formatDate, normalizeStatus, getStatusLabel,
   showToast, showConfirm, debounce, formatDateForInput,
-  sanitizePhoneForWhatsApp, getPaymentAging, showUndoToast
+  sanitizePhoneForWhatsApp, getPaymentAging, showUndoToast,
+  escapeHtml, normalizeId, idsEqual, getDisplayId
 } from '../utils.js';
+import { isAdmin } from '../auth.js';
 import { openInvoiceStudioModal, showInvoicePreview } from './invoices.js';
 import { navigate } from '../main.js';
 
@@ -131,6 +133,7 @@ export function renderMaterialOrders() {
 }
 
 export async function initMaterialOrders() {
+  if (!isAdmin()) return;
   await loadMaterialOrders();
   renderMaterialStats();
   bindMaterialEvents();
@@ -286,23 +289,23 @@ function renderMaterialTable() {
     const isSelected = selectedOrderIds.has(order.id);
 
     const mappedInvoice = (currentInvoices || []).find(inv => 
-      (order.invoiceId && inv.id === order.invoiceId) || 
-      inv.mappedComponentOrderId === order.id || 
-      inv.metadata?.component_order_id === order.id
+      (order.invoiceId && idsEqual(inv.id, order.invoiceId)) || 
+      idsEqual(inv.mappedComponentOrderId, order.id) || 
+      idsEqual(inv.metadata?.component_order_id, order.id)
     );
 
     return `
-      <tr data-id="${order.id}" class="${isSelected ? 'row-selected' : ''}">
+      <tr data-id="${escapeHtml(order.id)}" class="${isSelected ? 'row-selected' : ''}">
         <td style="text-align:center;">
-          <input type="checkbox" class="material-row-checkbox table-checkbox" data-id="${order.id}" ${isSelected ? 'checked' : ''} />
+          <input type="checkbox" class="material-row-checkbox table-checkbox" data-id="${escapeHtml(order.id)}" ${isSelected ? 'checked' : ''} />
         </td>
         <td class="cell-name">
-          <div style="font-weight:600;">${order.customerName || '—'}</div>
+          <div style="font-weight:600;">${escapeHtml(order.customerName || '—')}</div>
           <div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap; margin-top:3px;">
             ${order.batchId ? `
-              <span class="badge lot-badge view-lot-packet" data-lot="${order.batchId}" style="cursor:pointer;" title="Click to View / Print Multi-Page Packet (${order.batchId})">
+              <span class="badge lot-badge view-lot-packet" data-lot="${escapeHtml(order.batchId)}" style="cursor:pointer;" title="Click to View / Print Multi-Page Packet (${escapeHtml(order.batchId)})">
                 <span class="material-icons-round" style="font-size:11px;">local_shipping</span>
-                <span>${order.batchId} • List ${order.lotListNumber || 1}</span>
+                <span>${escapeHtml(order.batchId)} • List ${escapeHtml(order.lotListNumber || 1)}</span>
               </span>
             ` : `
               <span class="badge lot-badge-pending" title="Awaiting batch allocation">
@@ -311,87 +314,87 @@ function renderMaterialTable() {
               </span>
             `}
             ${order.linkedProjectId ? `
-              <span class="jump-to-project" data-project-id="${order.linkedProjectId}" style="font-size:0.68rem; color:var(--accent-purple); cursor:pointer; text-decoration:underline;" title="Click to jump to Project Order #${order.linkedProjectId}">
-                (Proj #${order.linkedProjectId})
+              <span class="jump-to-project" data-project-id="${escapeHtml(order.linkedProjectId)}" style="font-size:0.68rem; color:var(--accent-purple); cursor:pointer; text-decoration:underline;" title="Click to jump to Project Order #${escapeHtml(order.linkedProjectId)}">
+                (Proj #${escapeHtml(order.linkedProjectId)})
               </span>
             ` : ''}
           </div>
           ${mappedInvoice ? `
             <div style="margin-top:2px;">
-              <span class="status-badge view-order-invoice" data-invoice-id="${mappedInvoice.id}" style="cursor:pointer; display:inline-flex; align-items:center; gap:3px; font-size:0.68rem; background:rgba(99,102,241,0.12); color:var(--accent-primary-light); border:1px solid rgba(99,102,241,0.25);" title="View Tax Invoice (${mappedInvoice.metadata?.invoice_no})">
+              <span class="status-badge view-order-invoice" data-invoice-id="${escapeHtml(mappedInvoice.id)}" style="cursor:pointer; display:inline-flex; align-items:center; gap:3px; font-size:0.68rem; background:rgba(99,102,241,0.12); color:var(--accent-primary-light); border:1px solid rgba(99,102,241,0.25);" title="View Tax Invoice (${escapeHtml(mappedInvoice.metadata?.invoice_no)})">
                 <span class="material-icons-round" style="font-size:11px;">receipt</span>
-                <span>${mappedInvoice.metadata?.invoice_no || 'Invoice'}</span>
+                <span>${escapeHtml(mappedInvoice.metadata?.invoice_no || 'Invoice')}</span>
               </span>
             </div>
           ` : ''}
         </td>
         <td>
           <span class="status-badge ${isProjectOrder ? 'pending' : 'completed'}" style="font-size:0.7rem;">
-            ${isProjectOrder ? 'Project Order' : (order.orderType || 'Component')}
+            ${isProjectOrder ? 'Project Order' : escapeHtml(order.orderType || 'Component')}
           </span>
         </td>
-        <td class="cell-secondary">${formatDate(order.orderDate)}</td>
+        <td class="cell-secondary">${escapeHtml(formatDate(order.orderDate))}</td>
         <td>
           ${(() => {
             const raw = order.materialItem || '—';
             const lines = raw.split(/[\r\n]+/).filter(l => l.trim());
-            if (lines.length <= 1) return `<div>${raw}</div>`;
+            if (lines.length <= 1) return `<div>${escapeHtml(raw)}</div>`;
             return `
-              <div title="${raw.replace(/"/g, '&quot;')}">
-                ${lines.slice(0, 3).map(l => `<div style="font-size:0.78rem; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:240px;">${l}</div>`).join('')}
+              <div title="${escapeHtml(raw)}">
+                ${lines.slice(0, 3).map(l => `<div style="font-size:0.78rem; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:240px;">${escapeHtml(l)}</div>`).join('')}
                 ${lines.length > 3 ? `<div style="font-size:0.68rem; color:var(--accent-primary-light); font-weight:600; margin-top:2px;">+ ${lines.length - 3} more items</div>` : ''}
               </div>
             `;
           })()}
         </td>
-        <td>${order.qty || '—'}</td>
-        <td class="cell-money">${isProjectOrder ? '—' : formatCurrency(order.unitPrice)}</td>
+        <td>${escapeHtml(order.qty || '—')}</td>
+        <td class="cell-money">${isProjectOrder ? '—' : escapeHtml(formatCurrency(order.unitPrice))}</td>
         <td class="cell-money">
-          ${isProjectOrder ? `<span style="font-size:0.72rem; color:var(--accent-purple); font-weight:700;" title="Customer payment is tracked under Project Orders">Project Billed</span>` : formatCurrency(order.totalPrice)}
+          ${isProjectOrder ? `<span style="font-size:0.72rem; color:var(--accent-purple); font-weight:700;" title="Customer payment is tracked under Project Orders">Project Billed</span>` : escapeHtml(formatCurrency(order.totalPrice))}
         </td>
         <td class="cell-money ${parseFloat(order.balance) > 0 ? 'negative' : ''}">
           ${isProjectOrder ? '—' : `
-            <div>${formatCurrency(order.balance)}</div>
+            <div>${escapeHtml(formatCurrency(order.balance))}</div>
             ${(() => {
               const aging = getPaymentAging(order);
               if (!aging) return '';
               return `
                 <div style="margin-top:2px;">
-                  <span style="font-size:0.65rem; padding:1px 5px; border-radius:4px; font-weight:700; background:${aging.level === 'critical' ? 'rgba(239,68,68,0.15)' : 'rgba(245,158,11,0.15)'}; color:${aging.level === 'critical' ? 'var(--text-danger)' : 'var(--text-warning)'};" title="${aging.days} days elapsed without full payment">
-                    ${aging.label}
+                  <span style="font-size:0.65rem; padding:1px 5px; border-radius:4px; font-weight:700; background:${aging.level === 'critical' ? 'rgba(239,68,68,0.15)' : 'rgba(245,158,11,0.15)'}; color:${aging.level === 'critical' ? 'var(--text-danger)' : 'var(--text-warning)'};" title="${escapeHtml(aging.days)} days elapsed without full payment">
+                    ${escapeHtml(aging.label)}
                   </span>
                 </div>
               `;
             })()}
           `}
         </td>
-        <td class="cell-money" style="font-weight:600;">${formatCurrency(order.wholesaleTotal)}</td>
-        <td class="cell-money">${formatCurrency(order.porterCharge)}</td>
+        <td class="cell-money" style="font-weight:600;">${escapeHtml(formatCurrency(order.wholesaleTotal))}</td>
+        <td class="cell-money">${escapeHtml(formatCurrency(order.porterCharge))}</td>
         <td class="cell-money ${netProfit >= 0 ? 'positive' : 'negative'}">
-          ${isProjectOrder ? `<span style="font-size:0.72rem; color:var(--text-tertiary);" title="Profit calculated in Project Order">In Project</span>` : formatCurrency(order.netProfit)}
+          ${isProjectOrder ? `<span style="font-size:0.72rem; color:var(--text-tertiary);" title="Profit calculated in Project Order">In Project</span>` : escapeHtml(formatCurrency(order.netProfit))}
         </td>
-        <td><span class="status-badge ${status}">${getStatusLabel(status)}</span></td>
+        <td><span class="status-badge ${escapeHtml(status)}">${escapeHtml(getStatusLabel(status))}</span></td>
         <td>
           <div class="row-actions">
             ${order.contactNo ? `
-              <button title="WhatsApp Customer" class="whatsapp-material" data-id="${order.id}" style="color:#25D366">
+              <button title="WhatsApp Customer" class="whatsapp-material" data-id="${escapeHtml(order.id)}" style="color:#25D366">
                 <span class="material-icons-round">chat</span>
               </button>
             ` : ''}
             ${order.batchId ? `
-              <button title="Print Multi-Page Packet (${order.batchId})" class="btn-print-lot view-lot-packet" data-lot="${order.batchId}" style="color:var(--accent-purple)">
+              <button title="Print Multi-Page Packet (${escapeHtml(order.batchId)})" class="btn-print-lot view-lot-packet" data-lot="${escapeHtml(order.batchId)}" style="color:var(--accent-purple)">
                 <span class="material-icons-round">print</span>
               </button>
             ` : ''}
-            <button title="${mappedInvoice ? 'View Tax Invoice (' + (mappedInvoice.metadata?.invoice_no || '') + ')' : 'Create & Map Invoice for this Component Order'}" class="btn-invoice-action ${mappedInvoice ? 'has-invoice' : ''}" data-order-id="${order.id}" data-invoice-id="${mappedInvoice ? mappedInvoice.id : ''}">
+            <button title="${mappedInvoice ? 'View Tax Invoice (' + escapeHtml(mappedInvoice.metadata?.invoice_no || '') + ')' : 'Create & Map Invoice for this Component Order'}" class="btn-invoice-action ${mappedInvoice ? 'has-invoice' : ''}" data-order-id="${escapeHtml(order.id)}" data-invoice-id="${mappedInvoice ? escapeHtml(mappedInvoice.id) : ''}">
               <span class="material-icons-round" style="color:${mappedInvoice ? 'var(--accent-primary-light)' : 'var(--text-tertiary)'};">
                 ${mappedInvoice ? 'receipt_long' : 'post_add'}
               </span>
             </button>
-            <button title="Edit" class="edit-material" data-id="${order.id}">
+            <button title="Edit" class="edit-material" data-id="${escapeHtml(order.id)}">
               <span class="material-icons-round">edit</span>
             </button>
-            <button title="Delete" class="delete delete-material" data-id="${order.id}">
+            <button title="Delete" class="delete delete-material" data-id="${escapeHtml(order.id)}">
               <span class="material-icons-round">delete</span>
             </button>
           </div>
@@ -494,7 +497,7 @@ function bindMaterialEvents() {
     // Row selection checkbox
     const rowCb = e.target.closest('.material-row-checkbox');
     if (rowCb) {
-      const id = parseInt(rowCb.dataset.id, 10);
+      const id = normalizeId(rowCb.dataset.id);
       if (rowCb.checked) {
         selectedOrderIds.add(id);
       } else {
@@ -508,8 +511,8 @@ function bindMaterialEvents() {
 
     const viewInv = e.target.closest('.view-order-invoice');
     if (viewInv) {
-      const invId = parseInt(viewInv.dataset.invoiceId, 10);
-      const inv = (currentInvoices || []).find(i => i.id === invId);
+      const invId = normalizeId(viewInv.dataset.invoiceId);
+      const inv = (currentInvoices || []).find(i => idsEqual(i.id, invId));
       if (inv) {
         await navigate('invoices');
         showInvoicePreview(inv);
@@ -519,10 +522,10 @@ function bindMaterialEvents() {
 
     const invAction = e.target.closest('.btn-invoice-action');
     if (invAction) {
-      const orderId = parseInt(invAction.dataset.orderId, 10);
-      const invId = invAction.dataset.invoiceId ? parseInt(invAction.dataset.invoiceId, 10) : null;
+      const orderId = normalizeId(invAction.dataset.orderId);
+      const invId = invAction.dataset.invoiceId ? normalizeId(invAction.dataset.invoiceId) : null;
       if (invId) {
-        const inv = (currentInvoices || []).find(i => i.id === invId);
+        const inv = (currentInvoices || []).find(i => idsEqual(i.id, invId));
         if (inv) {
           await navigate('invoices');
           showInvoicePreview(inv);
@@ -537,11 +540,12 @@ function bindMaterialEvents() {
     // 1-Click jump to linked Project Order
     const jumpProj = e.target.closest('.jump-to-project');
     if (jumpProj) {
-      const projId = parseInt(jumpProj.dataset.projectId, 10);
-      if (projId) {
+      const projId = normalizeId(jumpProj.dataset.projectId);
+      if (projId !== null && projId !== '') {
         await navigate('projects');
         setTimeout(() => {
-          const row = document.querySelector(`tr[data-id="${projId}"]`);
+          const row = Array.from(document.querySelectorAll('tr[data-id]'))
+            .find(r => idsEqual(r.dataset.id, projId));
           if (row) {
             row.scrollIntoView({ behavior: 'smooth', block: 'center' });
             row.style.background = 'rgba(168,85,247,0.25)';
@@ -557,22 +561,23 @@ function bindMaterialEvents() {
     const whatsappBtn = e.target.closest('.whatsapp-material');
 
     if (whatsappBtn) {
-      const id = parseInt(whatsappBtn.dataset.id, 10);
-      const order = currentOrders.find(o => o.id === id);
+      const id = normalizeId(whatsappBtn.dataset.id);
+      const order = currentOrders.find(o => idsEqual(o.id, id));
       if (order) openMaterialWhatsAppDialog(order);
       return;
     }
 
     if (editBtn) {
-      const id = parseInt(editBtn.dataset.id);
-      const order = currentOrders.find(o => o.id === id);
+      const id = normalizeId(editBtn.dataset.id);
+      const order = currentOrders.find(o => idsEqual(o.id, id));
       if (order) openMaterialModal(order);
     }
 
     if (deleteBtn) {
-      const id = parseInt(deleteBtn.dataset.id);
-      const order = currentOrders.find(o => o.id === id);
-      const confirmed = await showConfirm('Delete Material Order', `Are you sure you want to delete material order #${id} (${order?.customerName || ''})?`);
+      const id = normalizeId(deleteBtn.dataset.id);
+      const order = currentOrders.find(o => idsEqual(o.id, id));
+      const dispId = order ? getDisplayId(order) : id;
+      const confirmed = await showConfirm('Delete Material Order', `Are you sure you want to delete material order #${dispId} (${order?.customerName || ''})?`);
       if (confirmed) {
         const res = await remove('materialOrders', id);
         selectedOrderIds.delete(id);
@@ -582,7 +587,7 @@ function bindMaterialEvents() {
         updateBadges();
 
         // 1-Click Undo Toast
-        showUndoToast(`Deleted material order #${id} (${order?.customerName || ''})`, async () => {
+        showUndoToast(`Deleted material order #${dispId} (${order?.customerName || ''})`, async () => {
           if (res?.trashRecordId) {
             await restoreFromTrash(res.trashRecordId);
             showToast(`Restored material order #${id} (${order?.customerName || ''})!`, 'success');
@@ -622,22 +627,12 @@ function bindMaterialEvents() {
       showToast('Select at least 1 order to assign to a LOT', 'error');
       return;
     }
-    const allBatches = await getAll('porterBatches');
+    const allBatches = (await getAll('porterBatches')).sort((a, b) => (b.lotId || '').localeCompare(a.lotId || ''));
     if (allBatches.length === 0) {
       showToast('No existing LOT found. Please click "Create New LOT".', 'info');
       return;
     }
-    const lotList = allBatches.map(b => b.lotId).join(', ');
-    const chosenLot = prompt(`Enter existing LOT ID to add orders (${lotList}):`, allBatches[0].lotId);
-    if (!chosenLot) return;
-    const cleanLot = chosenLot.trim().toUpperCase();
-    await batchOrdersIntoLot([...selectedOrderIds], cleanLot);
-    showToast(`Assigned ${selectedOrderIds.size} orders to ${cleanLot}!`, 'success');
-    selectedOrderIds.clear();
-    updateBatchBar();
-    await loadMaterialOrders();
-    renderMaterialStats();
-    openLotPdfModal(cleanLot);
+    openAssignExistingLotModal([...selectedOrderIds], allBatches);
   });
 
   document.getElementById('btn-batch-clear-selection')?.addEventListener('click', () => {
@@ -663,17 +658,17 @@ function openMaterialWhatsAppDialog(order) {
 
   container.innerHTML = `
     <div class="modal-header">
-      <h2><span class="material-icons-round" style="color:#25D366; vertical-align:middle;">chat</span> WhatsApp Message — ${order.customerName || 'Customer'}</h2>
+      <h2><span class="material-icons-round" style="color:#25D366; vertical-align:middle;">chat</span> WhatsApp Message — ${escapeHtml(order.customerName || 'Customer')}</h2>
       <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
     </div>
     <div class="modal-body">
-      <p style="color:var(--text-secondary); margin-bottom:16px;">Send instant WhatsApp update to <strong>+${cleanPhone}</strong>:</p>
+      <p style="color:var(--text-secondary); margin-bottom:16px;">Send instant WhatsApp update to <strong>+${escapeHtml(cleanPhone)}</strong>:</p>
       
       <div style="display:flex; flex-direction:column; gap:12px;">
         <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
           <strong style="color:var(--accent-green); display:block; margin-bottom:6px;">Option 1: Order Ready for Pickup / Dispatch</strong>
-          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${msgReady}"</p>
-          <a href="https://wa.me/${cleanPhone}?text=${encodeURIComponent(msgReady)}" target="_blank" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
+          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReady)}"</p>
+          <a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReady)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
             <span class="material-icons-round">send</span>
             <span>Send Order Ready</span>
           </a>
@@ -681,9 +676,9 @@ function openMaterialWhatsAppDialog(order) {
 
         ${balance > 0 ? `
           <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
-            <strong style="color:var(--text-warning); display:block; margin-bottom:6px;">Option 2: Payment Reminder (${formatCurrency(balance)})</strong>
-            <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${msgReminder}"</p>
-            <a href="https://wa.me/${cleanPhone}?text=${encodeURIComponent(msgReminder)}" target="_blank" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
+            <strong style="color:var(--text-warning); display:block; margin-bottom:6px;">Option 2: Payment Reminder (${escapeHtml(formatCurrency(balance))})</strong>
+            <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReminder)}"</p>
+            <a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReminder)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
               <span class="material-icons-round">send</span>
               <span>Send Payment Reminder</span>
             </a>
@@ -707,6 +702,10 @@ function openMaterialWhatsAppDialog(order) {
  * 1-Click WhatsApp list, Batching into LOT, and Sourcing Sheet
  */
 export async function openConsolidatedProcurementModal() {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
@@ -848,15 +847,15 @@ export async function openConsolidatedProcurementModal() {
               ` : procurement.items.map((item, idx) => `
                 <tr>
                   <td>${idx + 1}</td>
-                  <td style="font-weight:600; color:var(--text-primary);">${item.name}</td>
-                  <td><span class="status-badge" style="background:var(--bg-elevated); color:var(--text-secondary); font-size:0.7rem;">${item.category || 'General'}</span></td>
-                  <td style="text-align:center;"><span class="procurement-qty-badge">${item.totalQty}</span></td>
-                  <td style="text-align:right; color:var(--text-secondary);">${item.wholesaleUnitCost ? formatCurrency(item.wholesaleUnitCost) : '—'}</td>
-                  <td style="text-align:right; font-weight:600; color:var(--accent-purple);">${item.wholesaleUnitCost ? formatCurrency(item.wholesaleUnitCost * item.totalQty) : '—'}</td>
+                  <td style="font-weight:600; color:var(--text-primary);">${escapeHtml(item.name)}</td>
+                  <td><span class="status-badge" style="background:var(--bg-elevated); color:var(--text-secondary); font-size:0.7rem;">${escapeHtml(item.category || 'General')}</span></td>
+                  <td style="text-align:center;"><span class="procurement-qty-badge">${escapeHtml(item.totalQty)}</span></td>
+                  <td style="text-align:right; color:var(--text-secondary);">${item.wholesaleUnitCost ? escapeHtml(formatCurrency(item.wholesaleUnitCost)) : '—'}</td>
+                  <td style="text-align:right; font-weight:600; color:var(--accent-purple);">${item.wholesaleUnitCost ? escapeHtml(formatCurrency(item.wholesaleUnitCost * item.totalQty)) : '—'}</td>
                   <td>
                     ${item.orders.map(o => `
-                      <span class="order-source-chip" title="Order #${o.orderId}">
-                        ${o.customerName} <strong>(${o.qty})</strong>
+                      <span class="order-source-chip" title="Order #${escapeHtml(o.orderId)}">
+                        ${escapeHtml(o.customerName)} <strong>(${escapeHtml(o.qty)})</strong>
                       </span>
                     `).join('')}
                   </td>
@@ -872,10 +871,10 @@ export async function openConsolidatedProcurementModal() {
             <div style="border-bottom:2px solid #000; padding-bottom:12px; margin-bottom:16px; display:flex; justify-content:space-between; align-items:center;">
               <div>
                 <h1 style="margin:0; font-size:20px; font-weight:800;">PROJECT MAFIA — WHOLESALE PROCUREMENT LIST</h1>
-                <p style="margin:4px 0 0; font-size:12px; color:#555;">Supplier: Rajindra Electronics • Generated: ${new Date().toLocaleDateString('en-IN')}</p>
+                <p style="margin:4px 0 0; font-size:12px; color:#555;">Supplier: Rajindra Electronics • Generated: ${escapeHtml(new Date().toLocaleDateString('en-IN'))}</p>
               </div>
               <div style="text-align:right;">
-                <div style="font-size:14px; font-weight:bold;">${procurement.totalUniqueItems} Parts | ${procurement.totalUnits} Units</div>
+                <div style="font-size:14px; font-weight:bold;">${escapeHtml(procurement.totalUniqueItems)} Parts | ${escapeHtml(procurement.totalUnits)} Units</div>
               </div>
             </div>
             <table style="width:100%; border-collapse:collapse; font-size:12px;">
@@ -892,10 +891,10 @@ export async function openConsolidatedProcurementModal() {
                 ${procurement.items.map((item, idx) => `
                   <tr style="border-bottom:1px solid #eee;">
                     <td style="padding:6px;">${idx + 1}</td>
-                    <td style="padding:6px; font-weight:bold;">${item.name}</td>
-                    <td style="padding:6px; text-align:center; font-weight:bold; font-size:13px;">${item.totalQty}</td>
-                    <td style="padding:6px; text-align:right;">${item.wholesaleUnitCost ? '₹' + item.wholesaleUnitCost : ''}</td>
-                    <td style="padding:6px; font-size:11px; color:#555;">${item.orders.map(o => `${o.customerName} (${o.qty})`).join(', ')}</td>
+                    <td style="padding:6px; font-weight:bold;">${escapeHtml(item.name)}</td>
+                    <td style="padding:6px; text-align:center; font-weight:bold; font-size:13px;">${escapeHtml(item.totalQty)}</td>
+                    <td style="padding:6px; text-align:right;">${item.wholesaleUnitCost ? '₹' + escapeHtml(item.wholesaleUnitCost) : ''}</td>
+                    <td style="padding:6px; font-size:11px; color:#555;">${item.orders.map(o => `${escapeHtml(o.customerName)} (${escapeHtml(o.qty)})`).join(', ')}</td>
                   </tr>
                 `).join('')}
               </tbody>
@@ -1003,6 +1002,10 @@ export async function openConsolidatedProcurementModal() {
       const printSheet = document.getElementById('printable-procurement-sheet');
       if (!printSheet) return;
       const printWindow = window.open('', '_blank');
+      if (!printWindow) {
+        showToast('Pop-up blocked — please allow pop-ups or use browser Print.', 'warning');
+        return;
+      }
       printWindow.document.write(`
         <html>
           <head>
@@ -1030,6 +1033,10 @@ export async function openConsolidatedProcurementModal() {
 }
 
 export async function openMaterialModal(order = null, openWithInvoiceImport = false) {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const isEdit = !!order;
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
@@ -1057,7 +1064,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
             Add / Import Items List from Invoice:
           </strong>
           <span id="mat-invoice-import-status" class="status-badge ${mappedInvoice ? 'completed' : 'pending'}" style="font-size:0.7rem;">
-            ${mappedInvoice ? `✓ Linked to ${mappedInvoice.metadata?.invoice_no || 'Invoice'}` : '1-Click Auto-Fill'}
+            ${mappedInvoice ? `✓ Linked to ${escapeHtml(mappedInvoice.metadata?.invoice_no || 'Invoice')}` : '1-Click Auto-Fill'}
           </span>
         </div>
         <div style="display:grid; grid-template-columns:1fr auto; gap:10px; align-items:center;">
@@ -1069,7 +1076,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
               const itemCount = inv.items?.length || 0;
               const total = inv.customer?.grand_total || inv.total || 0;
               const isSelected = mappedInvoice && mappedInvoice.id === inv.id;
-              return `<option value="${inv.id}" ${isSelected ? 'selected' : ''}>${invNo} • ${custName} (${itemCount} items, ${formatCurrency(total)})</option>`;
+              return `<option value="${escapeHtml(inv.id)}" ${isSelected ? 'selected' : ''}>${escapeHtml(invNo)} • ${escapeHtml(custName)} (${itemCount} items, ${escapeHtml(formatCurrency(total))})</option>`;
             }).join('')}
           </select>
           <button type="button" class="btn-secondary btn-sm" id="btn-apply-invoice-import" style="padding:6px 14px; font-size:0.8rem; display:flex; align-items:center; gap:4px;">
@@ -1080,7 +1087,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
         <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.73rem; color:var(--text-tertiary); margin-top:6px;">
           <span>Loads invoice components, customer name, contact, total price, and wholesale costs.</span>
           ${mappedInvoice ? `
-            <button type="button" class="btn-xs btn-secondary btn-modal-view-invoice" data-invoice-id="${mappedInvoice.id}" style="padding:2px 8px; font-size:0.72rem;">
+            <button type="button" class="btn-xs btn-secondary btn-modal-view-invoice" data-invoice-id="${escapeHtml(mappedInvoice.id)}" style="padding:2px 8px; font-size:0.72rem;">
               <span class="material-icons-round" style="font-size:12px;">visibility</span> View Tax Invoice
             </button>
           ` : ''}
@@ -1090,7 +1097,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
       <form id="material-form" class="form-grid">
         <div class="form-group">
           <label class="form-label">Customer Name *</label>
-          <input class="form-input" type="text" name="customerName" value="${order?.customerName || ''}" required placeholder="Customer name" />
+          <input class="form-input" type="text" name="customerName" value="${escapeHtml(order?.customerName || '')}" required placeholder="Customer name" />
         </div>
         <div class="form-group">
           <label class="form-label">Order Type</label>
@@ -1102,14 +1109,14 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
         </div>
         <div class="form-group">
           <label class="form-label">Order Date</label>
-          <input class="form-input" type="date" name="orderDate" value="${formatDateForInput(order?.orderDate) || new Date().toISOString().split('T')[0]}" />
+          <input class="form-input" type="date" name="orderDate" value="${escapeHtml(formatDateForInput(order?.orderDate) || new Date().toISOString().split('T')[0])}" />
         </div>
         <div class="form-group full-width" style="position:relative;">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
             <label class="form-label" style="margin:0;">Component Items List *</label>
             <span style="font-size:0.73rem; color:var(--text-tertiary);">One component per line with quantity: e.g. "• Arduino Uno (2)"</span>
           </div>
-          <textarea class="form-textarea" name="materialItem" id="material-item-input" rows="4" required placeholder="• Component Name (1)&#10;• Component Name (2)&#10;(or import from invoice above / search catalog below)" style="font-family:monospace; font-size:0.85rem; line-height:1.5;">${order?.materialItem || ''}</textarea>
+          <textarea class="form-textarea" name="materialItem" id="material-item-input" rows="4" required placeholder="• Component Name (1)&#10;• Component Name (2)&#10;(or import from invoice above / search catalog below)" style="font-family:monospace; font-size:0.85rem; line-height:1.5;">${escapeHtml(order?.materialItem || '')}</textarea>
           
           <div style="margin-top:6px; display:flex; gap:8px; align-items:center; position:relative;">
             <span class="material-icons-round" style="font-size:16px; color:var(--accent-primary-light);">search</span>
@@ -1148,7 +1155,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
         </div>
         <div class="form-group">
           <label class="form-label">Contact Number</label>
-          <input class="form-input" type="text" name="contactNo" value="${order?.contactNo || ''}" placeholder="10-digit phone" />
+          <input class="form-input" type="text" name="contactNo" value="${escapeHtml(order?.contactNo || '')}" placeholder="10-digit phone" />
         </div>
         <div class="form-group">
           <label class="form-label">Order Status</label>
@@ -1170,7 +1177,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
         </div>
         <div class="form-group full-width">
           <label class="form-label">Tracking / Notes</label>
-          <textarea class="form-textarea" name="trackingNotes">${order?.trackingNotes || order?.notes || ''}</textarea>
+          <textarea class="form-textarea" name="trackingNotes">${escapeHtml(order?.trackingNotes || order?.notes || '')}</textarea>
         </div>
       </form>
     </div>
@@ -1248,19 +1255,19 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
 
   document.getElementById('btn-apply-invoice-import')?.addEventListener('click', () => {
     const invSelect = document.getElementById('mat-import-invoice-select');
-    const invId = parseInt(invSelect?.value, 10);
+    const invId = invSelect?.value ? normalizeId(invSelect.value) : null;
     if (!invId) {
       showToast('Please select an invoice from the dropdown', 'warning');
       return;
     }
-    const inv = allInvoices.find(i => i.id === invId);
+    const inv = allInvoices.find(i => idsEqual(i.id, invId));
     applyInvoiceToForm(inv);
   });
 
   document.getElementById('mat-import-invoice-select')?.addEventListener('change', (e) => {
-    const invId = parseInt(e.target.value, 10);
+    const invId = e.target.value ? normalizeId(e.target.value) : null;
     if (invId) {
-      const inv = allInvoices.find(i => i.id === invId);
+      const inv = allInvoices.find(i => idsEqual(i.id, invId));
       applyInvoiceToForm(inv);
     }
   });
@@ -1289,10 +1296,10 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
       }
 
       catalogDropdown.innerHTML = matches.map(m => `
-        <div class="bom-catalog-item" data-name="${m.name}" data-cost="${m.wholesale_unit_cost || 0}">
+        <div class="bom-catalog-item" data-name="${escapeHtml(m.name)}" data-cost="${escapeHtml(m.wholesale_unit_cost || 0)}">
           <div>
-            <strong style="color:var(--text-primary); display:block;">${m.name}</strong>
-            <span style="font-size:0.75rem; color:var(--text-tertiary);">${m.category}</span>
+            <strong style="color:var(--text-primary); display:block;">${escapeHtml(m.name)}</strong>
+            <span style="font-size:0.75rem; color:var(--text-tertiary);">${escapeHtml(m.category)}</span>
           </div>
           <div style="font-size:0.8rem; font-weight:600; color:var(--accent-purple);">
             ₹${(m.wholesale_unit_cost || 0).toFixed(2)}
@@ -1331,8 +1338,8 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
 
   // Invoice mapping buttons in modal
   document.querySelector('.btn-modal-view-invoice')?.addEventListener('click', async (e) => {
-    const invId = parseInt(e.currentTarget.dataset.invoiceId, 10);
-    const inv = allInvoices.find(i => i.id === invId);
+    const invId = normalizeId(e.currentTarget.dataset.invoiceId);
+    const inv = allInvoices.find(i => idsEqual(i.id, invId));
     if (inv) {
       overlay.classList.add('hidden');
       await navigate('invoices');
@@ -1375,6 +1382,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
       let savedOrderId = order?.id;
       if (isEdit) {
         data.id = order.id;
+        if (order.displayId !== undefined) data.displayId = order.displayId;
         data.createdAt = order.createdAt;
         data.batchId = order.batchId || '';
         data.lotId = order.lotId || order.batchId || '';
@@ -1393,7 +1401,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
 
       // Two-way sync: If linked to a project order, automatically update wholesale parts cost on project
       if (data.linkedProjectId) {
-        const proj = await getById('projectOrders', parseInt(data.linkedProjectId, 10));
+        const proj = await getById('projectOrders', data.linkedProjectId);
         if (proj) {
           if (wholesaleTotal > 0) proj.materialCost = wholesaleTotal;
           if (data.batchId) proj.batchId = data.batchId;
@@ -1407,7 +1415,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
 
       // If linked to an invoice, ensure invoice points back to this component order
       if (selectedInvoiceId && savedOrderId) {
-        const targetInv = allInvoices.find(i => i.id === selectedInvoiceId);
+        const targetInv = allInvoices.find(i => idsEqual(i.id, selectedInvoiceId));
         if (targetInv) {
           targetInv.mappedComponentOrderId = savedOrderId;
           if (!targetInv.metadata) targetInv.metadata = {};
@@ -1436,6 +1444,10 @@ async function updateBadges() {
  * Modal to Create a new LOT from selected orders, giving each order List 1, List 2...
  */
 export async function openCreateLotModal(orderIds = []) {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   if (!orderIds || orderIds.length === 0) {
     showToast('Please select at least one order to create a LOT', 'error');
     return;
@@ -1516,10 +1528,10 @@ export async function openCreateLotModal(orderIds = []) {
                   return `
                     <tr>
                       <td><strong style="color:var(--accent-purple);">List ${idx + 1}</strong></td>
-                      <td><strong>${o.customerName}</strong></td>
-                      <td><span class="status-badge ${o.orderType === 'Component Order' ? 'completed' : 'pending'}" style="font-size:0.68rem;">${o.orderType}</span></td>
-                      <td>${title}</td>
-                      <td>${formatCurrency(o.wholesaleTotal)}</td>
+                      <td><strong>${escapeHtml(o.customerName)}</strong></td>
+                      <td><span class="status-badge ${o.orderType === 'Component Order' ? 'completed' : 'pending'}" style="font-size:0.68rem;">${escapeHtml(o.orderType)}</span></td>
+                      <td>${escapeHtml(title)}</td>
+                      <td>${escapeHtml(formatCurrency(o.wholesaleTotal))}</td>
                     </tr>
                   `;
                 }).join('')}
@@ -1580,11 +1592,79 @@ export async function openCreateLotModal(orderIds = []) {
 }
 
 /**
+ * Modal for appending selected orders into an existing LOT without overwriting its Porter charge or existing list numbers
+ */
+function openAssignExistingLotModal(orderIds, existingBatches) {
+  const overlay = document.getElementById('modal-overlay');
+  const container = document.getElementById('modal-container');
+  if (!overlay || !container) return;
+
+  container.innerHTML = `
+    <div class="modal-header">
+      <div>
+        <h2 style="display:flex; align-items:center; gap:8px;">
+          <span class="material-icons-round" style="color:var(--accent-primary-light);">drive_file_move</span>
+          <span>Add ${orderIds.length} Orders to Existing LOT</span>
+        </h2>
+        <p style="font-size:0.8rem; color:var(--text-secondary); margin-top:2px;">
+          Existing list numbers, wholesaler, and Porter charges are preserved; split is recalculated across all orders.
+        </p>
+      </div>
+      <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
+    </div>
+    <div class="modal-body">
+      <form id="assign-existing-lot-form">
+        <div class="form-group full-width">
+          <label class="form-label">Select Destination LOT *</label>
+          <select class="form-select" name="lotId" id="assign-existing-lot-select" required>
+            ${existingBatches.map(b => `
+              <option value="${escapeHtml(b.lotId)}">
+                ${escapeHtml(b.lotId)} — ${escapeHtml(b.wholesaler || 'Rajindra Electronics')} (${b.ordersCount || 0} orders • Porter ${escapeHtml(formatCurrency(b.totalPorterCharge || 0))})
+              </option>
+            `).join('')}
+          </select>
+        </div>
+      </form>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-secondary" id="modal-cancel">Cancel</button>
+      <button class="btn-primary" id="btn-confirm-assign-existing-lot">
+        <span class="material-icons-round">check</span>
+        <span>Append to LOT</span>
+      </button>
+    </div>
+  `;
+
+  overlay.classList.remove('hidden');
+  document.getElementById('modal-close').onclick = () => overlay.classList.add('hidden');
+  document.getElementById('modal-cancel').onclick = () => overlay.classList.add('hidden');
+  overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
+
+  document.getElementById('btn-confirm-assign-existing-lot').onclick = async () => {
+    const chosenLot = document.getElementById('assign-existing-lot-select')?.value?.trim();
+    if (!chosenLot) return;
+
+    await batchOrdersIntoLot(orderIds, chosenLot, null, null, null, { appendMode: true });
+    showToast(`Appended ${orderIds.length} order(s) to ${chosenLot}!`, 'success');
+    overlay.classList.add('hidden');
+    selectedOrderIds.clear();
+    updateBatchBar();
+    await loadMaterialOrders();
+    renderMaterialStats();
+    openLotPdfModal(chosenLot);
+  };
+}
+
+/**
  * Modal to display and print the Multi-Page PDF packet:
  * Page 1 = Consolidated Master Sourcing Sheet for Rajindra Electronics
  * Pages 2 to N = Individual Polybag Workshop Slips (List 1, List 2...)
  */
 export async function openLotPdfModal(lotId) {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
@@ -1623,10 +1703,10 @@ export async function openLotPdfModal(lotId) {
       <div>
         <h2 style="display:flex; align-items:center; gap:8px;">
           <span class="material-icons-round" style="color:var(--accent-purple); font-size:26px;">inventory</span>
-          <span>${packet.lotId} — Multi-Page Workshop & Sourcing Packet</span>
+          <span>${escapeHtml(packet.lotId)} — Multi-Page Workshop & Sourcing Packet</span>
         </h2>
         <p style="font-size:0.8rem; color:var(--text-secondary); margin-top:2px;">
-          ${packet.orderCount} Numbered Lists (List 1 to List ${packet.orderCount}) • ${packet.totalUnits} Total Components
+          ${escapeHtml(packet.orderCount)} Numbered Lists (List 1 to List ${escapeHtml(packet.orderCount)}) • ${escapeHtml(packet.totalUnits)} Total Components
         </p>
       </div>
       <div style="display:flex; align-items:center; gap:8px;">
@@ -1668,23 +1748,23 @@ export async function openLotPdfModal(lotId) {
             </div>
             <div style="text-align:right;">
               <div style="display:inline-block; border:2px solid #7c3aed; background:rgba(124,58,237,0.08); color:#7c3aed; font-weight:800; font-size:1.1rem; padding:4px 12px; border-radius:6px;">
-                ${packet.lotId}
+                ${escapeHtml(packet.lotId)}
               </div>
-              <div style="font-size:0.8rem; color:#555; margin-top:4px;">Date: ${formatDate(packet.date)}</div>
+              <div style="font-size:0.8rem; color:#555; margin-top:4px;">Date: ${escapeHtml(formatDate(packet.date))}</div>
             </div>
           </div>
 
           <div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:12px; background:#f9fafb; padding:12px 16px; border-radius:6px; border:1px solid #e5e7eb; margin-bottom:18px; font-size:0.85rem;">
-            <div><span style="color:#666;">WHOLESALER:</span><br><strong style="font-size:0.95rem; color:#000;">${packet.wholesaler}</strong></div>
-            <div><span style="color:#666;">TOTAL LISTS:</span><br><strong style="font-size:0.95rem; color:#000;">${packet.orderCount} Orders</strong></div>
-            <div><span style="color:#666;">TOTAL COMPONENTS:</span><br><strong style="font-size:0.95rem; color:#000;">${packet.totalUnits} Units</strong></div>
-            <div><span style="color:#666;">PORTER DELIVERY:</span><br><strong style="font-size:0.95rem; color:#000;">${formatCurrency(packet.totalPorterCharge)}</strong></div>
+            <div><span style="color:#666;">WHOLESALER:</span><br><strong style="font-size:0.95rem; color:#000;">${escapeHtml(packet.wholesaler)}</strong></div>
+            <div><span style="color:#666;">TOTAL LISTS:</span><br><strong style="font-size:0.95rem; color:#000;">${escapeHtml(packet.orderCount)} Orders</strong></div>
+            <div><span style="color:#666;">TOTAL COMPONENTS:</span><br><strong style="font-size:0.95rem; color:#000;">${escapeHtml(packet.totalUnits)} Units</strong></div>
+            <div><span style="color:#666;">PORTER DELIVERY:</span><br><strong style="font-size:0.95rem; color:#000;">${escapeHtml(formatCurrency(packet.totalPorterCharge))}</strong></div>
           </div>
 
           <!-- INDEX OF NUMBERED LISTS -->
           <div style="margin-bottom:20px;">
             <div style="font-size:0.85rem; font-weight:800; text-transform:uppercase; color:#374151; margin-bottom:6px; letter-spacing:0.5px;">
-              Numbered Bag Index (List 1 to List ${packet.orderCount}):
+              Numbered Bag Index (List 1 to List ${escapeHtml(packet.orderCount)}):
             </div>
             <table style="width:100%; border-collapse:collapse; font-size:0.82rem; border:1px solid #d1d5db;">
               <thead>
@@ -1700,12 +1780,12 @@ export async function openLotPdfModal(lotId) {
                 ${packet.lists.map(l => `
                   <tr>
                     <td style="border:1px solid #d1d5db; padding:6px 10px; text-align:center; font-weight:800; color:#7c3aed;">
-                      List ${l.listNumber}
+                      List ${escapeHtml(l.listNumber)}
                     </td>
-                    <td style="border:1px solid #d1d5db; padding:6px 10px; font-weight:600;">${l.customerName}</td>
-                    <td style="border:1px solid #d1d5db; padding:6px 10px;">${l.projectTitle}</td>
+                    <td style="border:1px solid #d1d5db; padding:6px 10px; font-weight:600;">${escapeHtml(l.customerName)}</td>
+                    <td style="border:1px solid #d1d5db; padding:6px 10px;">${escapeHtml(l.projectTitle)}</td>
                     <td style="border:1px solid #d1d5db; padding:6px 10px; text-align:center; font-weight:700;">${l.components.reduce((s, c) => s + c.qty, 0)}</td>
-                    <td style="border:1px solid #d1d5db; padding:6px 10px; text-align:center;">[ &nbsp; ] Bag #${l.listNumber}</td>
+                    <td style="border:1px solid #d1d5db; padding:6px 10px; text-align:center;">[ &nbsp; ] Bag #${escapeHtml(l.listNumber)}</td>
                   </tr>
                 `).join('')}
               </tbody>
@@ -1732,13 +1812,13 @@ export async function openLotPdfModal(lotId) {
                 ${packet.masterList.map((item, idx) => `
                   <tr>
                     <td style="border:1px solid #d1d5db; padding:5px 8px; text-align:center; color:#555;">${idx + 1}</td>
-                    <td style="border:1px solid #d1d5db; padding:5px 8px; font-weight:700;">${item.name}</td>
-                    <td style="border:1px solid #d1d5db; padding:5px 8px; color:#555;">${item.category}</td>
+                    <td style="border:1px solid #d1d5db; padding:5px 8px; font-weight:700;">${escapeHtml(item.name)}</td>
+                    <td style="border:1px solid #d1d5db; padding:5px 8px; color:#555;">${escapeHtml(item.category)}</td>
                     <td style="border:1px solid #d1d5db; padding:5px 8px; text-align:center; font-weight:800; font-size:0.95rem; color:#111;">
-                      ${item.totalQty}
+                      ${escapeHtml(item.totalQty)}
                     </td>
                     <td style="border:1px solid #d1d5db; padding:5px 8px; text-align:right; color:#555;">
-                      ${item.wholesaleUnitCost > 0 ? formatCurrency(item.wholesaleUnitCost) : '—'}
+                      ${item.wholesaleUnitCost > 0 ? escapeHtml(formatCurrency(item.wholesaleUnitCost)) : '—'}
                     </td>
                     <td style="border:1px solid #d1d5db; padding:5px 8px; text-align:center; font-size:1.1rem;">
                       ☐
@@ -1757,45 +1837,45 @@ export async function openLotPdfModal(lotId) {
 
         <!-- ================= PAGES 2 TO N: INDIVIDUAL POLYBAG SLIPS ================= -->
         ${packet.lists.map(list => `
-          <div class="lot-print-page" id="lot-page-list-${list.listNumber}" style="background:white; color:#111; padding:30px; border-radius:8px; border:1px solid #ddd; margin-bottom:20px;">
+          <div class="lot-print-page" id="lot-page-list-${escapeHtml(list.listNumber)}" style="background:white; color:#111; padding:30px; border-radius:8px; border:1px solid #ddd; margin-bottom:20px;">
             <div style="display:flex; justify-content:space-between; align-items:flex-start; border-bottom:2px solid #000; padding-bottom:12px; margin-bottom:16px;">
               <div>
                 <div style="display:inline-block; background:#000; color:#fff; font-size:0.7rem; font-weight:800; padding:2px 8px; border-radius:4px; text-transform:uppercase; margin-bottom:4px;">
                   PROJECT MAFIA WORKSHOP SLIP
                 </div>
                 <h1 style="margin:0; font-size:1.6rem; font-weight:800; color:#7c3aed;">
-                  ${packet.lotId} — LIST #${list.listNumber}
+                  ${escapeHtml(packet.lotId)} — LIST #${escapeHtml(list.listNumber)}
                 </h1>
                 <div style="font-size:0.85rem; color:#444; font-weight:600; margin-top:2px;">
-                  Bag #${list.listNumber} of ${packet.orderCount} in ${packet.lotId}
+                  Bag #${escapeHtml(list.listNumber)} of ${escapeHtml(packet.orderCount)} in ${escapeHtml(packet.lotId)}
                 </div>
               </div>
               <div style="text-align:right;">
                 <div style="border:2px dashed #000; padding:6px 14px; font-weight:800; font-size:1.1rem; background:#f9fafb;">
-                  POLYBAG #${list.listNumber}
+                  POLYBAG #${escapeHtml(list.listNumber)}
                 </div>
-                <div style="font-size:0.8rem; color:#666; margin-top:6px;">Date: ${formatDate(list.orderDate || packet.date)}</div>
+                <div style="font-size:0.8rem; color:#666; margin-top:6px;">Date: ${escapeHtml(formatDate(list.orderDate || packet.date))}</div>
               </div>
             </div>
 
             <div style="display:grid; grid-template-columns: 2fr 1fr; gap:12px; background:#f9fafb; padding:14px; border-radius:6px; border:1px solid #e5e7eb; margin-bottom:16px; font-size:0.88rem;">
               <div>
                 <div style="color:#666; font-size:0.75rem; text-transform:uppercase;">CLIENT / RECIPIENT:</div>
-                <strong style="font-size:1.1rem; color:#000;">${list.customerName}</strong>
-                <div style="color:#555; margin-top:2px;">Phone: ${list.phone || '—'}</div>
+                <strong style="font-size:1.1rem; color:#000;">${escapeHtml(list.customerName)}</strong>
+                <div style="color:#555; margin-top:2px;">Phone: ${escapeHtml(list.phone || '—')}</div>
               </div>
               <div>
                 <div style="color:#666; font-size:0.75rem; text-transform:uppercase;">PROJECT TITLE / PURPOSE:</div>
-                <strong style="font-size:1rem; color:#7c3aed;">${list.projectTitle}</strong>
+                <strong style="font-size:1rem; color:#7c3aed;">${escapeHtml(list.projectTitle)}</strong>
                 <div style="color:#555; margin-top:2px; font-size:0.78rem;">
-                  ${list.linkedProjectId ? `Linked Project Order #${list.linkedProjectId}` : `Component Order #${list.orderId}`}
+                  ${list.linkedProjectId ? `Linked Project Order #${escapeHtml(list.linkedProjectId)}` : `Component Order #${escapeHtml(list.orderId)}`}
                 </div>
               </div>
             </div>
 
             <div style="margin-bottom:16px;">
               <div style="font-size:0.82rem; font-weight:800; text-transform:uppercase; color:#374151; margin-bottom:6px;">
-                Components Checklist for Bag #${list.listNumber}:
+                Components Checklist for Bag #${escapeHtml(list.listNumber)}:
               </div>
               <table style="width:100%; border-collapse:collapse; font-size:0.85rem; border:1px solid #d1d5db;">
                 <thead>
@@ -1810,9 +1890,9 @@ export async function openLotPdfModal(lotId) {
                   ${list.components.map((c, idx) => `
                     <tr>
                       <td style="border:1px solid #d1d5db; padding:6px 10px; text-align:center; color:#555;">${idx + 1}</td>
-                      <td style="border:1px solid #d1d5db; padding:6px 10px; font-weight:700;">${c.name}</td>
+                      <td style="border:1px solid #d1d5db; padding:6px 10px; font-weight:700;">${escapeHtml(c.name)}</td>
                       <td style="border:1px solid #d1d5db; padding:6px 10px; text-align:center; font-weight:800; font-size:0.95rem; color:#7c3aed;">
-                        ${c.qty}
+                        ${escapeHtml(c.qty)}
                       </td>
                       <td style="border:1px solid #d1d5db; padding:6px 10px; text-align:center; font-size:1.1rem;">
                         ☐ Verified
@@ -1826,8 +1906,8 @@ export async function openLotPdfModal(lotId) {
             <div style="background:#fffbeb; border:1px solid #fef3c7; border-radius:6px; padding:12px; margin-bottom:16px; font-size:0.8rem; color:#92400e;">
               <strong>Packaging & Workshop Instructions:</strong><br>
               1. Count and check each part above.<br>
-              2. Place all parts together inside <strong>Polybag #${list.listNumber}</strong>.<br>
-              3. Write <strong>"${packet.lotId} - LIST ${list.listNumber} (${list.customerName})"</strong> on the exterior polybag sticker before handover or assembly.
+              2. Place all parts together inside <strong>Polybag #${escapeHtml(list.listNumber)}</strong>.<br>
+              3. Write <strong>"${escapeHtml(packet.lotId)} - LIST ${escapeHtml(list.listNumber)} (${escapeHtml(list.customerName)})"</strong> on the exterior polybag sticker before handover or assembly.
             </div>
 
             <div style="display:flex; justify-content:space-between; align-items:flex-end; border-top:1px dashed #999; padding-top:12px; font-size:0.8rem;">

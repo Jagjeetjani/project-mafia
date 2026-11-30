@@ -1,0 +1,64 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "users": {
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || root.child('users').child(auth.uid).child('role').val() === 'admin')",
+        ".write": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')"
+      }
+    },
+    "teamMembers": {
+      ".read": "auth != null",
+      ".write": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')"
+    },
+    "catalog": {
+      ".read": "auth != null",
+      ".write": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')"
+    },
+    "projectTemplates": {
+      ".read": "auth != null",
+      ".write": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')"
+    },
+    "orderIndex": {
+      ".read": "auth != null",
+      ".write": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')"
+    },
+    "projectOrders": {
+      ".read": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')",
+      ".write": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')"
+    },
+    "assignmentOrders": {
+      ".read": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')",
+      ".write": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')"
+    },
+    "materialOrders": {
+      ".read": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')",
+      ".write": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')"
+    },
+    "porterBatches": {
+      ".read": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')",
+      ".write": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')"
+    },
+    "customers": {
+      ".read": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')",
+      ".write": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')"
+    },
+    "invoices": {
+      ".read": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')",
+      ".write": "auth != null && (auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin')"
+    },
+    "workTasks": {
+      "$taskId": {
+        ".read": "auth != null && ((auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin') || data.child('assignedAuthUid').val() === auth.uid)",
+        ".write": "auth != null && ((auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin') || (data.exists() && newData.exists() && data.child('assignedAuthUid').val() === auth.uid && newData.child('assignedAuthUid').val() === data.child('assignedAuthUid').val() && newData.child('assignedToId').val() === data.child('assignedToId').val()))"
+      }
+    },
+    "staffExpenses": {
+      "$expenseId": {
+        ".read": "auth != null && ((auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin') || data.child('authUid').val() === auth.uid)",
+        ".write": "auth != null && ((auth.token.role === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'admin') || ((!data.exists() && newData.exists() && newData.child('authUid').val() === auth.uid && newData.child('status').val() === 'pending') || (data.exists() && newData.exists() && data.child('authUid').val() === auth.uid && data.child('status').val() === 'pending' && newData.child('authUid').val() === auth.uid && newData.child('status').val() === 'pending')))"
+      }
+    }
+  }
+}

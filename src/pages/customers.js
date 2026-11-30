@@ -3,8 +3,9 @@
  */
 import { getAll, add, update, remove } from '../db.js';
 import {
-  formatCurrency, formatDate, normalizeStatus, getStatusLabel, getInitials, showToast, showConfirm, debounce, cleanCustomerName
+  formatCurrency, formatDate, normalizeStatus, getStatusLabel, getInitials, showToast, showConfirm, debounce, cleanCustomerName, escapeHtml, normalizeId, idsEqual
 } from '../utils.js';
+import { isAdmin } from '../auth.js';
 
 let customers = [];
 let searchQuery = '';
@@ -45,6 +46,7 @@ export function renderCustomers() {
 }
 
 export async function initCustomers() {
+  if (!isAdmin()) return;
   await loadCustomers();
   bindCustomerEvents();
 }
@@ -110,18 +112,18 @@ function renderCustomerCards(data) {
   }
 
   grid.innerHTML = data.map(c => `
-    <div class="customer-card" data-id="${c.id}">
+    <div class="customer-card" data-id="${escapeHtml(c.id)}">
       <div class="customer-card-header">
-        <div class="customer-avatar">${getInitials(c.name)}</div>
+        <div class="customer-avatar">${escapeHtml(getInitials(c.name))}</div>
         <div>
-          <div class="customer-card-name">${c.name}</div>
-          <div class="customer-card-phone">${c.phone || 'No phone'}</div>
+          <div class="customer-card-name">${escapeHtml(c.name)}</div>
+          <div class="customer-card-phone">${escapeHtml(c.phone || 'No phone')}</div>
         </div>
         <div class="row-actions" style="margin-left:auto">
-          <button title="Edit" class="edit-customer" data-id="${c.id}">
+          <button title="Edit" class="edit-customer" data-id="${escapeHtml(c.id)}">
             <span class="material-icons-round">edit</span>
           </button>
-          <button title="Delete" class="delete delete-customer" data-id="${c.id}">
+          <button title="Delete" class="delete delete-customer" data-id="${escapeHtml(c.id)}">
             <span class="material-icons-round">delete</span>
           </button>
         </div>
@@ -169,15 +171,15 @@ function bindCustomerEvents() {
 
     if (editBtn) {
       e.stopPropagation();
-      const id = parseInt(editBtn.dataset.id);
-      const customer = customers.find(c => c.id === id);
+      const id = normalizeId(editBtn.dataset.id);
+      const customer = customers.find(c => idsEqual(c.id, id));
       if (customer) openCustomerModal(customer);
       return;
     }
 
     if (deleteBtn) {
       e.stopPropagation();
-      const id = parseInt(deleteBtn.dataset.id);
+      const id = normalizeId(deleteBtn.dataset.id);
       const confirmed = await showConfirm('Delete Customer', 'Are you sure you want to delete this customer?');
       if (confirmed) {
         await remove('customers', id);
@@ -188,14 +190,18 @@ function bindCustomerEvents() {
     }
 
     if (card) {
-      const id = parseInt(card.dataset.id);
-      const customer = customers.find(c => c.id === id);
+      const id = normalizeId(card.dataset.id);
+      const customer = customers.find(c => idsEqual(c.id, id));
       if (customer) openCustomerHistoryModal(customer);
     }
   });
 }
 
 export function openCustomerModal(customer = null) {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const isEdit = !!customer;
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
@@ -211,23 +217,23 @@ export function openCustomerModal(customer = null) {
       <form id="customer-form" class="form-grid">
         <div class="form-group">
           <label class="form-label">Name *</label>
-          <input class="form-input" type="text" name="name" value="${customer?.name || ''}" required />
+          <input class="form-input" type="text" name="name" value="${escapeHtml(customer?.name || '')}" required />
         </div>
         <div class="form-group">
           <label class="form-label">Phone</label>
-          <input class="form-input" type="text" name="phone" value="${customer?.phone || ''}" />
+          <input class="form-input" type="text" name="phone" value="${escapeHtml(customer?.phone || '')}" />
         </div>
         <div class="form-group">
           <label class="form-label">Email</label>
-          <input class="form-input" type="email" name="email" value="${customer?.email || ''}" />
+          <input class="form-input" type="email" name="email" value="${escapeHtml(customer?.email || '')}" />
         </div>
         <div class="form-group">
           <label class="form-label">Address</label>
-          <input class="form-input" type="text" name="address" value="${customer?.address || ''}" />
+          <input class="form-input" type="text" name="address" value="${escapeHtml(customer?.address || '')}" />
         </div>
         <div class="form-group full-width">
           <label class="form-label">Notes</label>
-          <textarea class="form-textarea" name="notes">${customer?.notes || ''}</textarea>
+          <textarea class="form-textarea" name="notes">${escapeHtml(customer?.notes || '')}</textarea>
         </div>
       </form>
     </div>
@@ -259,6 +265,7 @@ export function openCustomerModal(customer = null) {
     try {
       if (isEdit) {
         data.id = customer.id;
+        if (customer.displayId !== undefined) data.displayId = customer.displayId;
         data.createdAt = customer.createdAt;
         await update('customers', data);
         showToast('Customer updated');
@@ -336,6 +343,7 @@ async function autoSyncCustomers() {
  * 360-degree Customer Details & Multi-Order History Modal
  */
 export async function openCustomerHistoryModal(customer) {
+  if (!isAdmin()) return;
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
@@ -358,10 +366,10 @@ export async function openCustomerHistoryModal(customer) {
   container.innerHTML = `
     <div class="modal-header">
       <div style="display:flex; align-items:center; gap:12px;">
-        <div class="customer-avatar" style="width:42px; height:42px; font-size:1.05rem;">${getInitials(customer.name)}</div>
+        <div class="customer-avatar" style="width:42px; height:42px; font-size:1.05rem;">${escapeHtml(getInitials(customer.name))}</div>
         <div>
-          <h2 style="margin:0; font-size:1.25rem;">${customer.name}</h2>
-          <div style="font-size:0.8rem; color:var(--text-secondary);">${customer.phone ? `+91 ${customer.phone}` : 'No phone'} ${customer.email ? `• ${customer.email}` : ''}</div>
+          <h2 style="margin:0; font-size:1.25rem;">${escapeHtml(customer.name)}</h2>
+          <div style="font-size:0.8rem; color:var(--text-secondary);">${customer.phone ? `+91 ${escapeHtml(customer.phone)}` : 'No phone'} ${customer.email ? `• ${escapeHtml(customer.email)}` : ''}</div>
         </div>
       </div>
       <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
@@ -413,13 +421,13 @@ export async function openCustomerHistoryModal(customer) {
               <tbody>
                 ${custProjects.map(p => `
                   <tr>
-                    <td><strong>#${p.id}</strong></td>
-                    <td style="font-weight:600;">${p.projectName}</td>
-                    <td class="cell-secondary">${formatDate(p.orderDate)}</td>
-                    <td class="cell-money">${formatCurrency(p.payment)}</td>
-                    <td class="cell-money positive">${formatCurrency(p.received)}</td>
-                    <td class="cell-money ${parseFloat(p.pending) > 0 ? 'negative' : ''}">${formatCurrency(p.pending)}</td>
-                    <td><span class="status-badge ${normalizeStatus(p.status)}">${getStatusLabel(normalizeStatus(p.status))}</span></td>
+                    <td><strong>#${escapeHtml(p.id)}</strong></td>
+                    <td style="font-weight:600;">${escapeHtml(p.projectName)}</td>
+                    <td class="cell-secondary">${escapeHtml(formatDate(p.orderDate))}</td>
+                    <td class="cell-money">${escapeHtml(formatCurrency(p.payment))}</td>
+                    <td class="cell-money positive">${escapeHtml(formatCurrency(p.received))}</td>
+                    <td class="cell-money ${parseFloat(p.pending) > 0 ? 'negative' : ''}">${escapeHtml(formatCurrency(p.pending))}</td>
+                    <td><span class="status-badge ${escapeHtml(normalizeStatus(p.status))}">${escapeHtml(getStatusLabel(normalizeStatus(p.status)))}</span></td>
                   </tr>
                 `).join('')}
               </tbody>
@@ -455,13 +463,13 @@ export async function openCustomerHistoryModal(customer) {
                   const cleanItem = (m.materialItem || '').replace(/[\r\n]+/g, ' ').substring(0, 35);
                   return `
                     <tr>
-                      <td><strong>#${m.id}</strong></td>
-                      <td><span class="status-badge ${m.orderType === 'Component Order' ? 'completed' : 'pending'}" style="font-size:0.65rem">${m.orderType}</span></td>
-                      <td class="cell-secondary">${formatDate(m.orderDate)}</td>
-                      <td title="${m.materialItem}">${cleanItem}...</td>
-                      <td class="cell-money">${formatCurrency(m.totalPrice)}</td>
-                      <td class="cell-money">${formatCurrency(m.wholesaleTotal)}</td>
-                      <td><span class="status-badge ${normalizeStatus(m.orderStatus)}">${getStatusLabel(normalizeStatus(m.orderStatus))}</span></td>
+                      <td><strong>#${escapeHtml(m.id)}</strong></td>
+                      <td><span class="status-badge ${m.orderType === 'Component Order' ? 'completed' : 'pending'}" style="font-size:0.65rem">${escapeHtml(m.orderType)}</span></td>
+                      <td class="cell-secondary">${escapeHtml(formatDate(m.orderDate))}</td>
+                      <td title="${escapeHtml(m.materialItem)}">${escapeHtml(cleanItem)}...</td>
+                      <td class="cell-money">${escapeHtml(formatCurrency(m.totalPrice))}</td>
+                      <td class="cell-money">${escapeHtml(formatCurrency(m.wholesaleTotal))}</td>
+                      <td><span class="status-badge ${escapeHtml(normalizeStatus(m.orderStatus))}">${escapeHtml(getStatusLabel(normalizeStatus(m.orderStatus)))}</span></td>
                     </tr>
                   `;
                 }).join('')}
