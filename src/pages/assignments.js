@@ -654,3 +654,4 @@ export async function openAssignmentModal(order = null) {
     }
   });
 }
+
