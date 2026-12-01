@@ -11,7 +11,7 @@ import {
   showToast, showConfirm, debounce, formatDateForInput,
   sanitizePhoneForWhatsApp, getPaymentAging, showUndoToast,
   escapeHtml, sanitizeUrl, normalizeId, idsEqual, getDisplayId,
-  isAlreadyBound, getLocalDateString
+  isAlreadyBound, getLocalDateString, renderWindowedPagination
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
 
@@ -296,38 +296,15 @@ function renderAssignmentTable() {
 }
 
 function renderPagination() {
-  const container = document.getElementById('assignment-pagination');
-  if (!container) return;
-
-  const totalPages = Math.ceil(currentOrders.length / pageSize);
-  const start = (currentPage - 1) * pageSize + 1;
-  const end = Math.min(currentPage * pageSize, currentOrders.length);
-
-  container.innerHTML = `
-    <div class="pagination-info">
-      Showing ${currentOrders.length > 0 ? start : 0}–${end} of ${currentOrders.length} orders
-    </div>
-    <div class="pagination-controls">
-      <button ${currentPage <= 1 ? 'disabled' : ''} data-page="${currentPage - 1}">
-        <span class="material-icons-round">chevron_left</span>
-      </button>
-      ${Array.from({ length: totalPages }, (_, i) => i + 1).map(p => `
-        <button class="${p === currentPage ? 'active' : ''}" data-page="${p}">${p}</button>
-      `).join('')}
-      <button ${currentPage >= totalPages ? 'disabled' : ''} data-page="${currentPage + 1}">
-        <span class="material-icons-round">chevron_right</span>
-      </button>
-    </div>
-  `;
-
-  container.querySelectorAll('.pagination-controls button').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const page = parseInt(btn.dataset.page);
-      if (page && page >= 1 && page <= totalPages) {
-        currentPage = page;
-        renderAssignmentTable();
-      }
-    });
+  renderWindowedPagination(document.getElementById('assignment-pagination'), {
+    currentPage,
+    totalItems: currentOrders.length,
+    pageSize,
+    itemLabel: 'orders',
+    onPageChange: (page) => {
+      currentPage = page;
+      renderAssignmentTable();
+    }
   });
 }
 
@@ -653,6 +630,7 @@ export async function openAssignmentModal(order = null) {
     const workerId = data.assignedWorkerId ? normalizeId(data.assignedWorkerId) : null;
     const assignedWorker = teamMembers.find(m => idsEqual(m.id, workerId));
     data.assignedWorkerId = assignedWorker ? assignedWorker.id : workerId;
+    data.assignedAuthUid = assignedWorker?.authUid || null;
     data.assignedWorkerName = assignedWorker ? assignedWorker.name : '';
 
     try {

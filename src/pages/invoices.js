@@ -4,7 +4,7 @@
  * ₹700 free delivery rule, dual customer/internal summaries, and professional PDF/print.
  */
 import { getAll, add, update, remove, searchCatalog, getCatalog } from '../db.js';
-import { calculateInvoice, generateDefaultInvoiceNo, numberToWords } from '../invoiceCalculator.js';
+import { calculateInvoice, generateDefaultInvoiceNo, numberToWords, normalizeGstRate } from '../invoiceCalculator.js';
 import {
   formatCurrency, formatDate, formatDateForInput,
   showToast, showConfirm, debounce, escapeHtml, sanitizeUrl,
@@ -38,7 +38,7 @@ export function parseComponentsFromText(text, catalog = []) {
       name: matched ? matched.name : name,
       quantity: qty,
       wholesale_unit_cost: matched ? (matched.wholesale_unit_cost || 0) : 0,
-      gst_rate: matched?.gst_rate ?? 0.18,
+      gst_rate: normalizeGstRate(matched?.gst_rate, 0.18),
       unit_price_excl_tax: 0
     });
   });
@@ -540,7 +540,10 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   // Extract initial state
   let currentItems = [];
   if (existingInvoice && existingInvoice.items) {
-    currentItems = JSON.parse(JSON.stringify(existingInvoice.items));
+    currentItems = JSON.parse(JSON.stringify(existingInvoice.items)).map(item => ({
+      ...item,
+      gst_rate: normalizeGstRate(item.gst_rate ?? item.gstPct, 0.18)
+    }));
   } else if (currentMappedComponentOrderId) {
     const preOrder = materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId));
     if (preOrder) {
@@ -553,7 +556,8 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     paidDeliveryFee: existingInvoice?.delivery?.paidDeliveryFee || 0,
     packagingMisc: existingInvoice?.delivery?.packagingMisc || 0,
     customerDeliveryFeeAmount: existingInvoice?.delivery?.customerDeliveryFeeAmount ?? 50,
-    deliveryThreshold: existingInvoice?.delivery?.deliveryThreshold ?? 700
+    deliveryThreshold: existingInvoice?.delivery?.deliveryThreshold ?? 700,
+    discount: existingInvoice?.delivery?.discount ?? existingInvoice?.customer?.discount ?? 0
   };
 
   const preOrderObj = currentMappedComponentOrderId ? materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId)) : null;
@@ -734,6 +738,10 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
             <label class="form-label" style="font-size:0.8rem;">Free Delivery If Above (₹)</label>
             <input type="number" step="0.01" class="form-input" id="inv-delivery-threshold" value="${currentDelivery.deliveryThreshold}" />
           </div>
+          <div>
+            <label class="form-label" style="font-size:0.8rem;">Order Discount (₹)</label>
+            <input type="number" step="0.01" min="0" class="form-input" id="inv-discount" value="${currentDelivery.discount}" placeholder="0" />
+          </div>
         </div>
       </div>
 
@@ -797,6 +805,10 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
           <div class="invoice-summary-row">
             <span>Total GST:</span>
             <span id="sum-gst" class="font-mono">₹0.00</span>
+          </div>
+          <div class="invoice-summary-row" id="sum-discount-row" style="display:none; color:#10b981;">
+            <span>Discount:</span>
+            <span id="sum-discount" class="font-mono">- ₹0.00</span>
           </div>
           <div class="invoice-summary-row">
             <span id="label-delivery">Delivery Fee:</span>
@@ -906,6 +918,8 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     currentDelivery.customerDeliveryFeeAmount = Number.isNaN(rawCustFee) ? 0 : rawCustFee;
     const rawThreshold = parseFloat(document.getElementById('inv-delivery-threshold').value);
     currentDelivery.deliveryThreshold = Number.isNaN(rawThreshold) ? 700 : rawThreshold;
+    const rawDiscount = parseFloat(document.getElementById('inv-discount')?.value);
+    currentDelivery.discount = Number.isFinite(rawDiscount) && rawDiscount > 0 ? rawDiscount : 0;
 
     // Read metadata
     currentMeta.customer_name = document.getElementById('inv-customer-name').value.trim();
@@ -940,7 +954,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
 
       const stdRates = [0, 0.05, 0.12, 0.18, 0.28];
       itemsContainer.innerHTML = calculatedData.items.map((item, idx) => {
-        const rate = item.gst_rate ?? 0.18;
+        const rate = normalizeGstRate(item.gst_rate, 0.18);
         const rateChoices = stdRates.some(r => Math.abs(r - rate) < 0.0001)
           ? stdRates
           : [...stdRates, rate].sort((a, b) => a - b);
@@ -956,7 +970,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
             <button type="button" class="btn-xs btn-secondary btn-qty-inc" data-idx="${idx}" style="padding:2px 5px;">+</button>
           </div>
           <div>
-            <input type="number" class="form-input item-input-pretax" data-idx="${idx}" value="${item.unit_price_excl_tax}" style="padding:4px 8px; font-size:0.82rem; text-align:right;" />
+            <input type="number" step="0.01" class="form-input item-input-pretax" data-idx="${idx}" value="${item.unit_price_excl_tax}" style="padding:4px 8px; font-size:0.82rem; text-align:right;" />
           </div>
           <div style="text-align:center;">
             <select class="form-input item-input-gst" data-idx="${idx}" style="padding:3px 4px; font-size:0.78rem; text-align:center;">
@@ -993,6 +1007,16 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     const cust = calculatedData.customer;
     document.getElementById('sum-subtotal').textContent = formatCurrency(cust.subtotal);
     document.getElementById('sum-gst').textContent = formatCurrency(cust.total_gst);
+    const discRow = document.getElementById('sum-discount-row');
+    const discVal = document.getElementById('sum-discount');
+    if (discRow && discVal) {
+      if ((cust.discount || 0) > 0) {
+        discRow.style.display = 'flex';
+        discVal.textContent = '- ' + formatCurrency(cust.discount);
+      } else {
+        discRow.style.display = 'none';
+      }
+    }
     const delLabel = document.getElementById('label-delivery');
     if (cust.is_free_delivery) {
       delLabel.innerHTML = `Delivery Fee: <span style="color:#10b981; font-weight:600; font-size:0.75rem;">(Free ≥ ₹${currentDelivery.deliveryThreshold})</span>`;
@@ -1192,7 +1216,8 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
           name: proj.projectName,
           quantity: 1,
           wholesale_unit_cost: proj.materialCost || 0,
-          unit_price_excl_tax: Math.round(proj.payment / 1.18)
+          gst_rate: 0.18,
+          unit_price_excl_tax: parseFloat(((proj.payment || 0) / 1.18).toFixed(2))
         });
       }
       recalculateAndRender();
@@ -1229,7 +1254,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     }
 
     searchDropdown.innerHTML = matches.map(m => `
-      <div class="bom-catalog-item" data-name="${escapeHtml(m.name)}" data-cost="${escapeHtml(m.wholesale_unit_cost || 0)}">
+      <div class="bom-catalog-item" data-name="${escapeHtml(m.name)}" data-cost="${escapeHtml(m.wholesale_unit_cost || 0)}" data-gst="${escapeHtml(m.gst_rate ?? 0.18)}">
         <div>
           <strong style="color:var(--text-primary); display:block;">${escapeHtml(m.name)}</strong>
           <span style="font-size:0.75rem; color:var(--text-tertiary);">${escapeHtml(m.category)}</span>
@@ -1250,6 +1275,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     if (!row) return;
     const name = row.dataset.name;
     const cost = parseFloat(row.dataset.cost) || 0;
+    const gstRate = normalizeGstRate(row.dataset.gst, 0.18);
 
     const existing = currentItems.find(i => i.name.toLowerCase() === name.toLowerCase());
     if (existing) {
@@ -1259,6 +1285,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         name,
         quantity: 1,
         wholesale_unit_cost: cost,
+        gst_rate: gstRate,
         unit_price_excl_tax: 0 // Will auto calculate 25% target
       });
     }
@@ -1276,17 +1303,20 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
       fields: [
         { name: 'name', label: 'Item Description', placeholder: 'e.g. Custom 3D Enclosure', required: true, fullWidth: true },
         { name: 'wholesaleCost', label: 'Wholesale Cost (₹)', type: 'number', step: '0.01', defaultValue: '0' },
-        { name: 'gstPct', label: 'GST %', type: 'number', step: '1', defaultValue: '18' }
+        { name: 'gstPct', label: 'GST %', type: 'number', step: 'any', defaultValue: '18' }
       ]
     });
     if (!result || !result.name) return;
     const customCost = parseFloat(result.wholesaleCost) || 0;
-    const customGst = parseFloat(result.gstPct);
+    const customGstPct = parseFloat(result.gstPct);
+    const normalizedGst = (Number.isFinite(customGstPct) && customGstPct >= 0)
+      ? normalizeGstRate(customGstPct / 100, 0.18)
+      : 0.18;
     currentItems.push({
       name: result.name,
       quantity: 1,
       wholesale_unit_cost: customCost,
-      gst_rate: Number.isFinite(customGst) ? customGst : 18,
+      gst_rate: normalizedGst,
       unit_price_excl_tax: 0
     });
     recalculateAndRender();
@@ -1370,8 +1400,8 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     }
   });
 
-  // Delivery inputs change listeners
-  ['inv-delivery-service', 'inv-paid-delivery', 'inv-packaging-misc', 'inv-customer-delivery-fee', 'inv-delivery-threshold']
+  // Delivery & discount inputs change listeners
+  ['inv-delivery-service', 'inv-paid-delivery', 'inv-packaging-misc', 'inv-customer-delivery-fee', 'inv-delivery-threshold', 'inv-discount']
     .forEach(id => {
       document.getElementById(id)?.addEventListener('input', () => recalculateAndRender({ rebuildRows: false }));
     });
@@ -1630,8 +1660,7 @@ function renderCustomerTaxInvoice(container, invoice) {
         <tbody>
           ${items.map((item, idx) => {
     const excl = parseFloat(item.unit_price_excl_tax) || 0;
-    const gstRate = item.gst_rate !== undefined && item.gst_rate !== null ? (parseFloat(item.gst_rate) || 0) : 0.18;
-    const normRate = gstRate > 1 ? gstRate / 100 : gstRate;
+    const normRate = normalizeGstRate(item.gst_rate, 0.18);
     const qty = parseFloat(item.quantity) || 1;
     const incl = item.unit_price_incl_gst !== undefined ? (parseFloat(item.unit_price_incl_gst) || 0) : excl * (1 + normRate);
     const lineTotal = item.line_total !== undefined ? (parseFloat(item.line_total) || 0) : incl * qty;
@@ -1673,6 +1702,12 @@ function renderCustomerTaxInvoice(container, invoice) {
             <span style="color:#64748b;">Total GST:</span>
             <span style="font-family:monospace; font-weight:600;">₹${(cust.total_gst || 0).toFixed(2)}</span>
           </div>
+          ${(cust.discount || 0) > 0 ? `
+          <div style="display:flex; justify-content:space-between; padding:4px 0; color:#10b981;">
+            <span>Discount:</span>
+            <span style="font-family:monospace; font-weight:600;">- ₹${Number(cust.discount).toFixed(2)}</span>
+          </div>
+          ` : ''}
           <div style="display:flex; justify-content:space-between; padding:4px 0;">
             <span style="color:#64748b;">
               Delivery Fee ${cust.is_free_delivery ? '<span style="color:#10b981; font-weight:bold;">(Free ≥ ₹700)</span>' : ''}:

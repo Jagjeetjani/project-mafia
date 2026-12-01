@@ -1,77 +1,84 @@
 # Firebase Authentication & RTDB Rules Migration Guide (`project-mafia-d940c`)
 
-> **CRITICAL STOP GATE:** Per engineering policy, **no live Firebase Authentication provider changes, Firebase Console data mutations, or RTDB Security Rules deployments have been performed**. Client-side protections (XSS escaping, CSP, UI RBAC gating, salted PIN hashes + rate-limiting, pre-auth sync gating) are active locally, while server-side enforcement requires your approval and the manual/console steps below.
+> **CRITICAL STOP GATE:** Per engineering policy, **no live Firebase Authentication configuration changes, production RTDB records, or RTDB Security Rules deployments have been modified in this phase**. All Phase 6 client Auth, Account Request Approval workflows, and `database.rules.json` checks were verified strictly locally and on a local Firebase Database Emulator (`73/73` checks passing). Execute the manual/CLI steps below only after your explicit approval.
 
 ---
 
-## Why This Migration Is Mandatory
-Even with UI hiding and `db.js` session checks (`CRIT-01`/`CRIT-02`), anyone can query your RTDB REST endpoint directly (`https://project-mafia-d940c-default-rtdb.asia-southeast1.firebasedatabase.app/*.json`) unless Firebase RTDB Security Rules verify a cryptographic **Firebase Auth ID Token** on Google's servers.
+## 1. Security Architecture Summary (`database.rules.json`)
+
+[`database.rules.json`](./database.rules.json) enforces server-side identity, approval status, role separation, schema validation, and immutability:
+
+- **Default Deny:** Root `".read": false` and `".write": false`.
+- **Approval Gate Everywhere:** Operational & business paths explicitly check `root.child('users').child(auth.uid).child('status').val() === 'approved'` and role (`'admin'` or `'worker'`). Authenticated Firebase users whose status is `'pending'`, `'rejected'`, or `'disabled'` are blocked by RTDB rules from all business nodes, `/teamProfiles`, `/orderIndex`, `/workTasks`, and `/staffExpenses`.
+- **`/users/{uid}`:**
+  - Read: Self (`auth.uid === $uid`) OR Approved Admin (root listing `/users` denied to non-admins).
+  - Self-registration create (`!data.exists()`): Strictly requires `status === 'pending'` and forbids client-supplied `role`, `approvedBy`, `approvedAt`, `password`, `pinHash`, or `internalNote`.
+  - Updates/Approvals/Role changes/Disable: Approved Admin ONLY.
+- **`/usernames/{normalizedUsername}`:**
+  - Root `.read`: `false` and `.write`: `false`.
+  - Child `.read`: Strictly `auth != null && (data.child('uid').val() === auth.uid || approvedAdmin)` — blocks unauthenticated probes, pending users, and cross-user email harvesting completely.
+  - Child `.write`: Atomic 1-to-1 binding (`!data.exists() && !root.child('users').child(auth.uid).exists() && newRoot.child('users').child(auth.uid).child('username').val() === $username`), preventing duplicate claims or username squatting.
+  - Child `.validate`: Strictly `{ uid, email }` (`^[a-z0-9][a-z0-9_-]{2,29}$`).
+- **`/users/{uid}` & `/registrationRequests/{uid}`:** Cross-path `newRoot` enforcement guarantees pending self-registration writes `/users/$uid`, `/usernames/$username`, and `/registrationRequests/$uid` atomically together; `auth.token.role` JWT claims cannot bypass `/users/{uid}/status === 'approved'`; internal rejection remarks are schema-blocked here.
+- **`/auditLogs/{logId}`:** Approved Admin read ONLY; append-only write (`!data.exists() && newData.exists() && actorUid === auth.uid`) so neither admins nor workers can edit or delete existing audit events, and secrets/passwords/tokens are schema-rejected.
+- **`/workTasks` & `/staffExpenses`:** `.indexOn` enabled for `assignedAuthUid` and `authUid`; Workers can query strictly their own records (`query.orderByChild === 'assignedAuthUid' && query.equalTo === auth.uid`), update allowed worker progress fields (never `completed`, never reassigning), or log pending expenses (never self-reimbursing).
+- **`/catalog` (518 items w/ wholesale costs & margins), `/projectTemplates`, `/projectOrders`, `/assignmentOrders`, `/materialOrders`, `/porterBatches`, `/customers`, `/invoices`, `/teamMembers`, `/system`:** Approved Admin ONLY.
 
 ---
 
-## Pre-Cutover Backup Requirement (Non-Destructive)
-1. Open Firebase Console -> **Realtime Database** (`project-mafia-d940c`) -> `⋮` Menu -> **Export JSON**, OR open **Project Mafia -> Import / Export -> Full Backup (JSON)** (Wait until Phase 2 backup fix or export directly from Firebase Console!).
-2. Store that timestamped RTDB JSON snapshot safely offline before touching Auth or Rules.
+## 2. Step-by-Step Production Cutover Sequence (Only When Approved)
 
----
+### Step 1: Mandatory Full Backup First
+1. Open Firebase Console -> **Realtime Database** (`project-mafia-d940c`) -> `⋮` -> **Export JSON** and save securely offline.
+2. Take a secondary Admin **Import / Export -> Full Backup (JSON)** from the live application.
 
-## Exact Target Architecture & Rules
-
-### 1. Prepared Rule File
-See [`database.rules.json`](./database.rules.json) in the repository root. Key protections:
-- Default root deny (`".read": false, ".write": false`).
-- `invoices`, `customers`, `materialOrders`, `porterBatches`, `projectOrders`, `assignmentOrders`: **Admin-only read & write**.
-- `workTasks/$taskId`: Workers can read/update **only** tasks matching their `assignedAuthUid === auth.uid`, and cannot reassign tasks to another worker.
-- `staffExpenses/$expenseId`: Workers can read/create/edit **only** their own claims (`authUid === auth.uid`) and cannot self-mark `status: "reimbursed"`.
-- `orderIndex`: Non-financial lookup (`{ id, kind, title }`) synced by Admin so Workers can attach project expenses without ever having RTDB read permission on customer payments or phone numbers.
-- `users/$uid`: Role mapping (`{ role: "admin" | "worker", teamMemberId, username }`) writable **only by Admin** (bootstrapped once in Firebase Console).
-
-### 2. Firebase Console Setup Checklist
-1. **Enable Firebase Authentication:**
-   - Firebase Console -> **Authentication** -> **Sign-in method** -> Enable **Email/Password**.
-   - Create one Firebase Auth user per real team member (e.g., `admin@projectmafia.local` and worker emails). Copy each created **User UID**.
-2. **Map Auth UIDs in RTDB (`/users` & Existing Records):**
-   - In RTDB Data Console, create node `/users/{adminUid}`:
+### Step 2: Enable Firebase Email/Password Authentication & Bootstrap First Admin
+1. Firebase Console -> **Authentication -> Sign-in method -> Email/Password -> Enable -> Save**.
+2. Go to **Authentication -> Users -> Add user** and create the primary **Owner Admin** account with your private email & strong password. Copy its generated **UID** (`<OWNER_UID>`).
+3. In **Realtime Database -> Data**, create these exact records for the bootstrap Owner Admin (substituting `<OWNER_UID>`, `<owner_email>`, `<owner_username>`, `<Owner Full Name>`):
+   - `/users/<OWNER_UID>`:
      ```json
      {
+       "uid": "<OWNER_UID>",
+       "email": "<owner_email>",
+       "username": "<owner_username>",
+       "fullName": "<Owner Full Name>",
+       "name": "<Owner Full Name>",
        "role": "admin",
-       "teamMemberId": 1,
-       "username": "admin",
-       "active": true
+       "status": "approved",
+       "teamMemberId": "<OWNER_UID>",
+       "createdAt": "2026-12-02T00:00:00.000Z",
+       "updatedAt": "2026-12-02T00:00:00.000Z"
      }
      ```
-   - For each worker `{workerUid}`:
+   - `/usernames/<owner_username>`:
      ```json
      {
-       "role": "worker",
-       "teamMemberId": 2,
-       "username": "rahul",
-       "active": true
+       "uid": "<OWNER_UID>",
+       "email": "<owner_email>"
      }
      ```
-   - Backfill existing `/workTasks/{id}/assignedAuthUid` and `/staffExpenses/{id}/authUid` with each worker's Firebase Auth UID (can be done via a safe one-time Admin migration script once approved).
-3. **Update Secrets & API Key Restrictions:**
-   - Google Cloud Console -> Credentials -> Browser Key (`AIzaSy...` used in `src/firebase.js`):
-     - **Rotate** the key (since it is in Git history) and add **HTTP referrer restrictions**:
-       - `https://<your-github-username>.github.io/*`
-       - `http://localhost:5173/*`
-   - Configure GitHub Repository Secrets (for `.github/workflows/deploy.yml`):
-     - `VITE_FIREBASE_API_KEY`
-     - `VITE_FIREBASE_AUTH_DOMAIN`
-     - `VITE_FIREBASE_DATABASE_URL`
-     - `VITE_FIREBASE_PROJECT_ID`
-     - `VITE_FIREBASE_STORAGE_BUCKET`
-     - `VITE_FIREBASE_MESSAGING_SENDER_ID`
-     - `VITE_FIREBASE_APP_ID`
-     - `VITE_FIREBASE_MEASUREMENT_ID`
-   - Enable **Firebase App Check** with **reCAPTCHA v3** for Web.
-4. **Deploy RTDB Rules & Cut Over `auth.js`:**
-   - Upload `database.rules.json` via Firebase Console Rules tab (or `firebase deploy --only database`).
-   - Switch client login (`src/auth.js` + `src/pages/login.js`) from local PIN verification to `signInWithEmailAndPassword(auth, email, password)` (or Firebase Auth-backed worker accounts) and populate `/orderIndex`.
+   - `/teamProfiles/<OWNER_UID>` & `/teamMembers/<OWNER_UID>`: non-secret display metadata (`id`, `authUid`, `name`, `role`, `active: true`).
+
+### Step 3: Team Onboarding & Legacy Record Linking
+1. Have workshop staff open the deployed portal and click **Create Account** (never share passwords or PINs).
+2. Sign in with your Owner Admin account, open **Team & Access** (`#team`), approve each staff member, assign `worker` (or `admin`), and link any existing legacy `teamMembers` IDs if migrating historical tasks.
+3. For any pre-cutover `workTasks` / `staffExpenses` you choose to keep (if not executing [`FRESH_START_DATA_CLEANUP_PLAN.md`](./FRESH_START_DATA_CLEANUP_PLAN.md)), add `assignedAuthUid` / `authUid` matching each linked worker UID.
+
+### Step 4: Deploy Hardened RTDB Security Rules & Harden API Key / App Check
+1. Retain a copy of the prior RTDB rules snapshot in Firebase Console -> Realtime Database -> Rules -> Version History.
+2. Deploy [`database.rules.json`](./database.rules.json) via Firebase Console **Rules** editor or approved CLI `firebase deploy --only database`.
+3. In Google Cloud Console -> Credentials: add strict **HTTP referrer restrictions** (`https://<your-domain>/*`, `https://<user>.github.io/*`) and rotate `VITE_FIREBASE_API_KEY` into GitHub Secrets + enable **Firebase App Check (reCAPTCHA v3)**.
 
 ---
 
-## Required User Decision
-Please let me know:
-1. Do you want me to write the client-side `firebase/auth` + `/orderIndex` integration code next, OR keep local PIN compatibility while moving directly to Phase 2–4 fixes first and perform Firebase Console Auth cutover at the end?
-2. Confirm once you have exported a manual Firebase Console JSON backup before any RTDB rules deployment.
+## 3. Optional Trusted Cloud Function for Server-Side Username Login
+
+Because [`database.rules.json`](./database.rules.json) locks `/usernames/*` away from unauthenticated reads to prevent email harvesting, static email+password login works out-of-the-box with zero server code, while username-based sign-in should resolve usernames strictly inside a trusted Cloud Function backed by **Firebase App Check** and **IP rate limiting**:
+
+1. Deploy a Cloud Function (`resolveUsernameForAuth`) via Firebase Functions (Gen 2) with Firebase Admin SDK:
+   - Require valid `X-Firebase-AppCheck` token (`getAppCheck().verifyToken(...)`) and per-IP/per-username rate limiting.
+   - Normalize input (`^[a-z0-9][a-z0-9_-]{2,29}$`), look up `/usernames/{normalizedUsername}` using Admin SDK privileges (plus check `/users/{uid}/status`), and return `{ email }` ONLY for active/valid login attempts (or verify credentials/mint custom token cleanly on the server without returning emails at all if upgrading to full server sign-in proxy).
+   - Return identical HTTP 200 timing / generic failure semantics to prevent enumeration when coupled with client generic login errors.
+2. Configure build secret `VITE_USERNAME_LOOKUP_URL=https://<region>-project-mafia-d940c.cloudfunctions.net/resolveUsernameForAuth`.
+3. Without `VITE_USERNAME_LOOKUP_URL`, [`src/auth.js`](./src/auth.js) and [`src/pages/login.js`](./src/pages/login.js) safely guide users to sign in with their registered email address without touching `/usernames/*` unauthenticated.

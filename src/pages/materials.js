@@ -12,7 +12,8 @@ import {
   showToast, showConfirm, debounce, formatDateForInput,
   sanitizePhoneForWhatsApp, getPaymentAging, showUndoToast,
   escapeHtml, normalizeId, idsEqual, getDisplayId, triggerSafePrint,
-  isAlreadyBound, createModalAbortSignal, closeModalOverlay, getLocalDateString
+  isAlreadyBound, createModalAbortSignal, closeModalOverlay, getLocalDateString,
+  renderWindowedPagination
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
 import { navigate } from '../main.js';
@@ -406,38 +407,15 @@ function renderMaterialTable() {
 }
 
 function renderPagination() {
-  const container = document.getElementById('material-pagination');
-  if (!container) return;
-
-  const totalPages = Math.ceil(currentOrders.length / pageSize);
-  const start = (currentPage - 1) * pageSize + 1;
-  const end = Math.min(currentPage * pageSize, currentOrders.length);
-
-  container.innerHTML = `
-    <div class="pagination-info">
-      Showing ${currentOrders.length > 0 ? start : 0}–${end} of ${currentOrders.length} orders
-    </div>
-    <div class="pagination-controls">
-      <button ${currentPage <= 1 ? 'disabled' : ''} data-page="${currentPage - 1}">
-        <span class="material-icons-round">chevron_left</span>
-      </button>
-      ${Array.from({ length: totalPages }, (_, i) => i + 1).map(p => `
-        <button class="${p === currentPage ? 'active' : ''}" data-page="${p}">${p}</button>
-      `).join('')}
-      <button ${currentPage >= totalPages ? 'disabled' : ''} data-page="${currentPage + 1}">
-        <span class="material-icons-round">chevron_right</span>
-      </button>
-    </div>
-  `;
-
-  container.querySelectorAll('.pagination-controls button').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const page = parseInt(btn.dataset.page);
-      if (page && page >= 1 && page <= totalPages) {
-        currentPage = page;
-        renderMaterialTable();
-      }
-    });
+  renderWindowedPagination(document.getElementById('material-pagination'), {
+    currentPage,
+    totalItems: currentOrders.length,
+    pageSize,
+    itemLabel: 'orders',
+    onPageChange: (page) => {
+      currentPage = page;
+      renderMaterialTable();
+    }
   });
 }
 

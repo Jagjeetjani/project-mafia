@@ -176,3 +176,51 @@
 ### 3. Independent 4-Phase Static Re-Audit Scan
 - Verified `0` occurrences of `eval(`, `new Function(`, `data-pin`, `\bprompt\(`, `toISOString\(\)\.split\(`, `@ts-nocheck`, `user-scalable`, and `maximum-scale` across `index.html`, `src/`, and `public/`.
 - Verified only 1 `document.write` exists (`src/pages/materials.js:1030`), sanitized via `escapeHtml()` with null-guarded `window.open` + `triggerSafePrint('modal')` fallback.
+
+---
+
+## Phase 5 Verification Run & Multi-Runtime Evidence (2026-12-02)
+
+*(Strict separation preserved between mocked `jsdom` Vitest tests, real live Firebase RTDB Emulator checks, static CI checks, and real headless Google Chrome E2E execution against the final `dist/` build.)*
+
+### 1. Static Checks, Build & Dependency Security Audit
+- **`npm run lint` (`eslint .`):** **PASS** (`0` errors, `0` warnings).
+- **`npm run typecheck` (`tsc -p tsconfig.json --noEmit && tsc -p tsconfig.core.json --noEmit`):** **PASS** (`0` errors).
+- **`npm run audit:ci` (`node scripts/audit-check.mjs`):** **PASS** — `0` critical, `0` unallowlisted high runtime vulnerabilities (`websocket-driver <=0.7.5` resolved to `0.8.3` via `firebase 13.4.0`; `4` allowlisted unused Firestore transitive advisories logged).
+- **`npm run build` (`vite build`):** **PASS** (`40` modules transformed in `553ms`):
+  - `dist/index.html`: `10.11 kB` (`2.50 kB` gzip)
+  - `dist/assets/index-IQg2Nr9X.js`: `86,486 B` (`86.48 kB` / `24.25 kB` gzip)
+  - `dist/assets/index-ByYzEcS9.css`: `55,001 B` (`55.00 kB` / `9.88 kB` gzip)
+  - Lazy route/data chunks: `catalog-data` (`123,047 B`), `seed-data` (`40,776 B`), `projects` (`42,828 B`), `invoices` (`77,099 B`), `materials` (`77,156 B`), `vendor-firebase` (`160,610 B`), `vendor-chart` (`202,132 B`).
+- **`npm run verify:build` (`node scripts/verify-build.mjs`):** **PASS** — `20` assets precached in `dist/sw.js` (`BUILD_VERSION = '6e30e6947c'`), entry chunk `84.46 KiB`.
+
+### 2. Automated Unit & Integration Suite (`npm test` -> `vitest run`)
+- **Environment:** `jsdom` + mocked Firebase (`tests/phase1–5`), mocked/in-memory `idb`.
+- **Result:** **PASS — 66 / 66 tests passed across 12 test files** (`0` failed, `0` skipped, `10.00s`):
+  - Phases 1–4 suites (`10` files, `55 / 55` passed): `phase1-security.test.js` (`14/14`), `phase2-firebase-keys.test.js` (`1/1`), `phase2-db-integrity.test.js` (`7/7`), `phase2-lot-and-batches.test.js` (`2/2`), `phase2-invoices.test.js` (`3/3`), `phase2-workflow-accounting.test.js` (`4/4`), `phase3-print-and-listeners.test.js` (`6/6`), `phase3-parsing-dates-catalog.test.js` (`7/7`), `phase3-ui-workflows.test.js` (`7/7`), `phase4-pwa-performance-ci.test.js` (`4/4`).
+  - `tests/phase5-firebase-timeout.test.js`: **4 / 4 passed** (`navigator.onLine` fast-reject, `.info/connected` disconnect/recovery, `withCloudTimeout`, stale `previous_websocket_failure` cleanup + `goOffline`/`goOnline` cycle).
+  - `tests/phase5-blockers.test.js`: **7 / 7 passed** (`PRA-CRIT-02` warm Lie-Fi boot + offline restart overlay + reconnect queue drain; `PRA-HIGH-01` `normalizeGstRate` + mixed/decimal/discount math + `+ Custom Item` 18% modal GST; `PRA-HIGH-02` CSP `.lp` check; `PRA-HIGH-03` rules structure; `PRA-MED-01` `initDashboard` unmounted guard; `PRA-LOW-01` `1,000`-row windowed pagination).
+
+### 3. Live Firebase RTDB Security Rules Emulator Run (`PRA-HIGH-03`)
+- **Environment:** Live `firebase-tools@15.19.0` RTDB Emulator (`firebase-database-emulator-v4.11.2.jar`) running on portable Microsoft OpenJDK `21.0.13.1` (`project-mafia-test-default-rtdb`, Rules loaded directly from [database.rules.json](file:///c:/Project%20Mafia/database.rules.json) via `.settings/rules`).
+- **Result:** **PASS — 43 / 43 adversarial & functional rule assertions passed (`exit code 0`)**:
+  - Unauthenticated reads denied (`401`) on `/`, `/teamMembers`, `/teamProfiles`, `/catalog`, `/projectTemplates`, `/orderIndex`, `/projectOrders`, `/invoices`, `/workTasks/t1`, `/staffExpenses/e1`; unauthenticated write denied (`401`).
+  - Worker read denied (`401`) on `/teamMembers`, `/teamMembers/1`, `/catalog`, `/projectTemplates`, all 6 Admin business collections; Worker read allowed (`200`) on own `/teamMembers/2`, sanitized `/teamProfiles`, and `/orderIndex`.
+  - Privilege/schema blocks enforced (`401`): Worker `/users/$uid` self-escalation denied, plaintext `pin` in `/teamMembers` denied, `role`/`pinHash` in `/teamProfiles` denied, financial/phone PII in `/orderIndex` denied.
+  - Cross-worker & task integrity enforced: Worker B denied on Worker A's task/expense; Worker A denied setting `status: "completed"`, mutating any of 9 admin-controlled fields (`title`, `adminNotes`, `priority`, `dueDate`, `assignedBy`, `createdAt`, `assignedToId`, `assignedAuthUid`, `referenceLinks`), or deleting tasks; Worker A allowed `status: "review"` + `workerNotes` + `deliverableLink` (`200`).
+  - Expense integrity enforced: Worker A allowed valid `pending` expense (`200`); denied `status: "reimbursed"`, `amount <= 0` or `> 1000000`, editing already-reimbursed expenses, spoofing `workerId`, or deleting expenses. Admin allowed full completion, reimbursement, and admin reads (`200`).
+
+### 4. Real Google Chrome E2E Verification (`chrome.exe` + Synthetic Isolated RTDB Responder)
+- **Script 1 (`phase5-chrome-audit.mjs` on final rebuilt `dist/` — exit code `0`, `0` consoleErrors, `0` pageErrors, `0` cspViolations):**
+  - **Cold Boot & SW:** `mainFrameNavCountOnColdBoot: 1` (zero surprise reload), `swControlledOnColdBoot: true`, `staffCardsRendered: 3`.
+  - **`.lp` Long-Polling Under CSP:** Forced WS failure + `firebase:previous_websocket_failure = 'true'` -> `lpScriptRequestedCount: 2` (`https://...firebasedatabase.app/.lp?...`), `cspViolationsCount: 0`, `staffCardsStillRenderedAfterWsFailure: true`.
+  - **Dashboard Unmount Guard:** Rapid logout from Dashboard followed by `cloud-data-changed` -> `newPageErrorsAfterLoggedOutCloudEvent: 0`.
+  - **Invoice Custom + Mixed GST + Discount:** ESP32 (`1000 @ 18%`) + Arduino (`1000 @ 5%`) + `+ Custom Item` (`200 @ 18%`, dropdown `'0.18'`) + ₹20 discount -> `subtotal: "₹2,200.00"`, `gst: "₹266.00"`, `discount: "- ₹20.00"`, `grandTotal: "₹2,446.00"`, focus preserved in `.item-input-pretax`, preview contains `18%`, `5%`, `Discount 20.00`.
+  - **SW `V1 -> V2` Cache Eviction:** Updated server SW to `p5v2update` -> auto-reload activated V2, purged old `project-mafia-6e30e6947c` cache (`oldCacheEvicted: true`, `v2CacheActive: true`).
+  - **500-Order Windowed Pagination & Viewports:** `renderedRowsPerPage: 15`, `paginationButtonsCount: 6` (`<= 11`), `hasEllipsis: true`, page `2` click -> `Showing 16–30`, `hasPageHorizontalOverflow: false` on `1440x900` and `390x844`.
+  - **Offline Lifecycle Across Real Browser Process Restart (`launchPersistentContext`):**
+    - Offline save modal closed in **`538 ms`**; offline create, edit, and create+delete persisted cleanly (`queueBeforeBrowserClose: 7`).
+    - Killed Chrome context & relaunched fresh persistent Chrome **with `offline: true`**: Dashboard boot rendered in **`649 ms`**; direct reload on `#projects` rendered in **`364 ms`**; offline created & edited items visible, deleted temp item hidden (`queueAfterOfflineRelaunch: 7`).
+    - Reconnected online -> cleared `previous_websocket_failure`, established WS (`activeSockets: 1`, `syncLabel: 'Cloud Active'`), flushed queue (`remainingQueuePostReconnect: 0`, `syncedRestartOrderCount: 1`, `deletedOrderStillGone: true`, `editedOrderSynced: true`), repeated offline/online toggle produced zero duplicates.
+- **Script 2 (`full-chrome-audit.mjs` on final `dist/` — online/offline workflows checked before legacy hardcoded V1-SW assertion):**
+  - Confirmed online auth & Logout 7-store IDB wipe (`0` remaining), Projects + BOM Recipe submodal + Undo original ID preservation (`originalIdPreservedOnUndo: true`), Creative Order creation, `LOT-99` + Add-to-Existing preserving `List 1`/`List 2` & ₹250 Porter + 3-page LOT print, Batches confirm delete, Invoices (`₹266.00` GST / `₹2,466.00` total) + QR loaded, Customer 360 aggregation, 11-store backup JSON + RFC-4180 CSV preview, Worker RBAC + expense redaction + review submission + Admin approval/settlement, and mid-session offline save modal closing (`offlineModalClosedWithin5s: true`, `queuedItemsWhileOffline: 2`, `remainingQueueAfterReconnect: 0`). *(Legacy `offlineReloadRenderedWithin6s` selector expected `#dashboard-stats` while page was on `#projects`, now explicitly verified in `phase5-chrome-audit.mjs` at `364 ms`, and pre-Phase-5 `swUpdate` line expected removed `c85b2c7250` cache hash.)*

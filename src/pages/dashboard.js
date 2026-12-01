@@ -74,13 +74,15 @@ export function renderDashboard() {
 
 export async function initDashboard() {
   if (!isAdmin()) return;
+  if (!document.getElementById('dashboard-stats')) return;
   const stats = await getDashboardStats();
 
   const asgStats = stats.assignmentStats || { totalOrders: 0, totalRevenue: 0, totalProfit: 0, totalPending: 0, orders: [] };
   const totalCustomerOrders = stats.projectStats.totalOrders + (stats.materialStats.directSalesCount ?? stats.materialStats.totalOrders) + asgStats.totalOrders;
 
-  // Render stats cards
+  // Render stats cards (re-verify DOM mount after async stats fetch)
   const statsGrid = document.getElementById('dashboard-stats');
+  if (!statsGrid || !isAdmin()) return;
   statsGrid.innerHTML = `
     <div class="stat-card">
       <div class="stat-card-header">

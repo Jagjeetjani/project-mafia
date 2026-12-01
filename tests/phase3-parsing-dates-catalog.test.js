@@ -18,13 +18,30 @@ function getIdbMap(name) {
 vi.mock('../src/firebase.js', () => ({
   initFirebase: vi.fn(() => ({ app: {}, rtdb: {} })),
   cloudSave: vi.fn(async (storeName, data) => data),
-  cloudDelete: vi.fn(async () => {}),
-  cloudClear: vi.fn(async () => {}),
-  cloudBulkSave: vi.fn(async () => {}),
+  cloudDelete: vi.fn(async () => { }),
+  cloudClear: vi.fn(async () => { }),
+  cloudBulkSave: vi.fn(async () => { }),
   cloudGetAll: vi.fn(async () => []),
   cloudGetById: vi.fn(async () => null),
-  subscribeToStore: vi.fn(() => () => {}),
+  cloudGetPath: vi.fn(async () => null),
+  cloudSetPath: vi.fn(async () => null),
+  cloudUpdatePaths: vi.fn(async () => ({})),
+  hasUsernameResolverEndpoint: vi.fn(() => false),
+  resolveUsernameEmailViaBackend: vi.fn(async () => ({ configured: false, email: '' })),
+  initFirebaseAuth: vi.fn(() => null),
+  ensureAuthPersistence: vi.fn(async () => { }),
+  getCurrentFirebaseAuthUser: vi.fn(() => null),
+  waitForInitialAuthUser: vi.fn(async () => null),
+  subscribeAuthState: vi.fn(() => () => { }),
+  firebaseRegisterEmailPassword: vi.fn(),
+  firebaseSignInEmailPassword: vi.fn(),
+  firebaseSignOut: vi.fn(async () => { }),
+  firebaseSendPasswordReset: vi.fn(async () => { }),
+  firebaseDeleteCurrentAuthUser: vi.fn(async () => { }),
+  subscribeToStore: vi.fn(() => () => { }),
+  subscribeToPath: vi.fn(() => () => { }),
   unsubscribeAllStores: vi.fn(),
+  unsubscribeAllPaths: vi.fn(),
   isCloudConnected: vi.fn(() => true),
   CLOUD_STORES: [
     'projectOrders', 'materialOrders', 'porterBatches', 'customers',
@@ -40,9 +57,9 @@ vi.mock('idb', () => ({
     get: async (name, key) => getIdbMap(name).get(key),
     put: async (name, item) => { getIdbMap(name).set(item.id, JSON.parse(JSON.stringify(item))); },
     add: async () => 1,
-    delete: async () => {},
-    clear: async () => {},
-    transaction: () => ({ store: { put: () => {} }, done: Promise.resolve() })
+    delete: async () => { },
+    clear: async () => { },
+    transaction: () => ({ store: { put: () => { } }, done: Promise.resolve() })
   }))
 }));
 
@@ -54,7 +71,7 @@ import { calculateInvoice } from '../src/invoiceCalculator.js';
 import { parseComponentsFromText } from '../src/pages/invoices.js';
 import { defaultProjectRecipes } from '../src/data/projectRecipes.js';
 import { add, resetDbStateForTests } from '../src/db.js';
-import { setCurrentUser } from '../src/auth.js';
+import { setTestSessionUser as setCurrentUser } from '../src/auth.js';
 import { renderProjectOrders, initProjectOrders } from '../src/pages/projects.js';
 import { renderMaterialOrders, initMaterialOrders } from '../src/pages/materials.js';
 import { renderAssignments, initAssignments } from '../src/pages/assignments.js';

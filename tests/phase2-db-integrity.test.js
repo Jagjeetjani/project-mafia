@@ -54,8 +54,25 @@ vi.mock('../src/firebase.js', () => ({
     const item = mockCloudStore.get(storeName)?.get(String(id));
     return item ? JSON.parse(JSON.stringify(item)) : null;
   }),
+  cloudGetPath: vi.fn(async () => null),
+  cloudSetPath: vi.fn(async () => null),
+  cloudUpdatePaths: vi.fn(async () => ({})),
+  hasUsernameResolverEndpoint: vi.fn(() => false),
+  resolveUsernameEmailViaBackend: vi.fn(async () => ({ configured: false, email: '' })),
+  initFirebaseAuth: vi.fn(() => null),
+  ensureAuthPersistence: vi.fn(async () => {}),
+  getCurrentFirebaseAuthUser: vi.fn(() => null),
+  waitForInitialAuthUser: vi.fn(async () => null),
+  subscribeAuthState: vi.fn(() => () => {}),
+  firebaseRegisterEmailPassword: vi.fn(),
+  firebaseSignInEmailPassword: vi.fn(),
+  firebaseSignOut: vi.fn(async () => {}),
+  firebaseSendPasswordReset: vi.fn(async () => {}),
+  firebaseDeleteCurrentAuthUser: vi.fn(async () => {}),
   subscribeToStore: vi.fn(() => () => {}),
+  subscribeToPath: vi.fn(() => () => {}),
   unsubscribeAllStores: vi.fn(),
+  unsubscribeAllPaths: vi.fn(),
   isCloudConnected: vi.fn(() => cloudOnline),
   CLOUD_STORES: [
     'projectOrders', 'materialOrders', 'porterBatches', 'customers',
@@ -102,7 +119,9 @@ vi.mock('idb', () => ({
   }))
 }));
 
-import { setCurrentUser, checkAndSeedTeam } from '../src/auth.js';
+import { setTestSessionUser as setCurrentUser } from '../src/auth.js';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   initDB, getAll, getById, add, update, remove, clearStore, bulkAdd,
   restoreFromTrash, flushOfflineQueue, exportAllData, importData,
@@ -292,8 +311,10 @@ describe('Phase 2 — Complete 11-Store Backup, ClearStore IDB & Safe Offline Bo
     expect(await getAll('projectTemplates')).toEqual([]);
     expect(getIdbMap('_syncQueue').size).toBe(0);
 
-    // checkAndSeedTeam must NOT seed default accounts offline
-    await checkAndSeedTeam();
+    // Legacy default PIN bootstrap seeding must not exist in auth module
+    const authSrc = fs.readFileSync(path.resolve('src/auth.js'), 'utf8');
+    expect(authSrc).not.toContain('checkAndSeedTeam');
+    expect(authSrc).not.toContain("'1234'");
     expect(await getAll('teamMembers')).toEqual([]);
   });
 

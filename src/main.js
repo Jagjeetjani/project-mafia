@@ -8,7 +8,12 @@ import {
   resetProjectOrdersToSeed, resetMaterialOrdersToSeed,
   clearSensitiveSessionData, isStoreCloudVerified
 } from './db.js';
-import { getCurrentUser, logout, isAdmin, checkAndSeedTeam } from './auth.js';
+import { isCloudConnected, cloudGetPath } from './firebase.js';
+import {
+  initAuthSession, recheckCurrentAccountStatus,
+  getCurrentUser, getCurrentAccountState, logout, isAdmin,
+  loadAdminAccountManagementData
+} from './auth.js';
 import { showToast, formatCurrency, cleanCustomerName, escapeHtml, sanitizeCssColor, idsEqual, isAlreadyBound, closeModalOverlay } from './utils.js';
 
 // Register PWA Service Worker externally (CSP script-src 'self' compliant)
@@ -17,13 +22,21 @@ if (
   'serviceWorker' in navigator &&
   (window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
 ) {
+  let swRefreshing = false;
+  let expectSwUpdateReload = !!navigator.serviceWorker.controller;
+
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js').then((reg) => {
+      if (reg.waiting && navigator.serviceWorker.controller) {
+        expectSwUpdateReload = true;
+        reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+      }
       reg.addEventListener('updatefound', () => {
         const newWorker = reg.installing;
         if (!newWorker) return;
         newWorker.addEventListener('statechange', () => {
           if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+            expectSwUpdateReload = true;
             // Activate updated cache on next navigation or reload cleanly
             newWorker.postMessage({ type: 'SKIP_WAITING' });
           }
@@ -34,10 +47,10 @@ if (
     });
   });
 
-  // Reload once if an updated SW takes control so new HTML doesn't request deleted chunk hashes
-  let swRefreshing = false;
+  // Reload once ONLY when upgrading from a pre-existing SW controller;
+  // cold first-time activation (clients.claim) must never trigger an unexpected reload.
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (swRefreshing) return;
+    if (!expectSwUpdateReload || swRefreshing) return;
     swRefreshing = true;
     window.location.reload();
   });
@@ -72,15 +85,15 @@ let currentPage = 'dashboard';
 // Initialize Application
 document.addEventListener('DOMContentLoaded', async () => {
   try {
+    // Restore persisted Firebase Auth session and verify authoritative RTDB /users/{uid} status + role BEFORE loading stores
+    await initAuthSession();
     const bootUser = getCurrentUser();
-    // Phase 1 Security: Only pre-load public profile list before login; gate business stores behind authenticated session
-    await initDB(bootUser ? null : ['teamMembers']);
-    await checkAndSeedTeam();
 
-    if (bootUser?.role === 'admin') {
-      await checkAndSeedDatabase();
-    }
-    if (bootUser) {
+    if (bootUser && bootUser.status === 'approved') {
+      await initDB();
+      if (bootUser.role === 'admin') {
+        await checkAndSeedDatabase();
+      }
       await updateSidebarBadges();
     }
 
@@ -102,9 +115,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Cross-device real-time sync listener:
     // When any device modifies data, instantly refresh badges and active view without scroll jumping or wiping inputs!
     window.addEventListener('cloud-data-changed', async (e) => {
-      if (!getCurrentUser()) return;
       const { storeName } = e.detail || {};
+      const activeUser = getCurrentUser();
+      if (!activeUser || activeUser.status !== 'approved') return;
+
       await updateSidebarBadges();
+
+      const appEl = document.getElementById('app');
+      if (!appEl || appEl.style.display === 'none') return;
 
       const storeToRouteMap = {
         projectOrders: 'projects',
@@ -120,6 +138,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (routes[currentPage]?.adminOnly && !isAdmin()) return;
 
       if (currentPage === 'dashboard' || (storeToRouteMap[storeName] && currentPage === storeToRouteMap[storeName])) {
+        if (currentPage === 'dashboard' && !document.getElementById('dashboard-stats')) return;
         const overlay = document.getElementById('modal-overlay');
         if (!overlay || overlay.classList.contains('hidden')) {
           // If the user is actively typing in a search box or input, do not interrupt them!
@@ -149,15 +168,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     });
 
-    // Initialize UI for current user or show login screen
-    const user = getCurrentUser();
-    setupAppForRole(user);
+    // Initialize UI for verified approved user or show Sign-In / Account Status portal
+    setupAppForRole(bootUser);
 
-    // Update storage status indicator in sidebar footer
-    const storageEl = document.getElementById('storage-status');
-    if (storageEl) {
-      storageEl.innerHTML = `<span style="color:var(--text-success);font-weight:600">● Firebase Cloud Live</span>`;
-    }
+    // Update storage status indicator in sidebar footer cleanly based on actual cloud state
+    updateCloudStatusIndicators({
+      connected: isCloudConnected() && (typeof navigator === 'undefined' || navigator.onLine !== false),
+      syncing: false
+    });
   } catch (err) {
     console.error('Initialization error:', err);
     showToast('Failed to initialize database: ' + err.message, 'error');
@@ -171,6 +189,15 @@ async function checkAndSeedDatabase() {
   // Never seed business stores offline if cloud verification failed — prevents corrupting/duplicating data
   if (!isStoreCloudVerified('projectOrders') || !isStoreCloudVerified('materialOrders')) {
     console.warn('Skipping automatic business DB seeding because Firebase cloud verification did not succeed.');
+    return;
+  }
+
+  // Never seed sample orders automatically after fresh-start cleanup or if catalog is already initialized
+  const [freshStartFlag, catalogCount] = await Promise.all([
+    cloudGetPath('system/freshStart', { allowNull: true }).catch(() => null),
+    count('catalog').catch(() => 0)
+  ]);
+  if (freshStartFlag === true || catalogCount > 0) {
     return;
   }
 
@@ -215,13 +242,10 @@ async function checkAndSeedDatabase() {
   }
 }
 
-function setupCloudSyncPill() {
+function updateCloudStatusIndicators({ connected = isCloudConnected(), syncing = false, text = '' } = {}) {
   const pill = document.getElementById('cloud-sync-pill');
   const label = document.getElementById('cloud-sync-label');
-
-  window.addEventListener('cloud-sync-status', (e) => {
-    if (!pill || !label) return;
-    const { connected, syncing, text } = e.detail || {};
+  if (pill && label) {
     pill.classList.remove('syncing', 'offline');
     if (syncing) {
       pill.classList.add('syncing');
@@ -229,6 +253,23 @@ function setupCloudSyncPill() {
       pill.classList.add('offline');
     }
     label.textContent = text || (connected ? 'Firebase Cloud Live' : 'Offline');
+  }
+
+  const storageEl = document.getElementById('storage-status');
+  if (storageEl) {
+    if (syncing) {
+      storageEl.innerHTML = '<span style="color:var(--accent-blue, #3b82f6);font-weight:600">↻ Syncing Cloud...</span>';
+    } else if (connected) {
+      storageEl.innerHTML = '<span style="color:var(--text-success);font-weight:600">● Firebase Cloud Live</span>';
+    } else {
+      storageEl.innerHTML = '<span style="color:var(--text-warning);font-weight:600">● Offline (Local Cache Active)</span>';
+    }
+  }
+}
+
+function setupCloudSyncPill() {
+  window.addEventListener('cloud-sync-status', (e) => {
+    updateCloudStatusIndicators(e.detail || {});
   });
 }
 
@@ -341,6 +382,15 @@ export async function updateSidebarBadges() {
     if (bottomM) bottomM.textContent = mCount;
     if (bottomB) bottomB.textContent = bCount;
     if (bottomT) bottomT.textContent = tCount;
+
+    const badgeTeam = document.getElementById('badge-team');
+    if (badgeTeam && isAdmin()) {
+      loadAdminAccountManagementData().then(({ accounts }) => {
+        const pendingCount = accounts.filter(a => a.status === 'pending').length;
+        badgeTeam.textContent = String(pendingCount);
+        badgeTeam.style.display = pendingCount > 0 ? '' : 'none';
+      }).catch(() => {});
+    }
   } catch (e) {
     console.warn('Could not update badges', e);
   }
@@ -350,28 +400,48 @@ export async function updateSidebarBadges() {
  * Setup Role-Based Access Control and Auth Listeners
  */
 function setupAuthListeners() {
-  window.addEventListener('auth-changed', async (e) => {
-    const user = e.detail?.user || null;
-    if (!user) {
-      await clearSensitiveSessionData();
-      setupAppForRole(null);
-      return;
-    }
+  if (!isAlreadyBound(document.body, 'pmAuthListenersBound')) {
+    let authTransitionChain = Promise.resolve();
+    window.addEventListener('pm-auth-changed', (e) => {
+      authTransitionChain = authTransitionChain.then(async () => {
+        const status = e.detail?.status || 'unauthenticated';
+        const user = getCurrentUser();
+        if (status !== 'approved' || !user) {
+          await clearSensitiveSessionData().catch(() => {});
+          setupAppForRole(null, getCurrentAccountState());
+          return;
+        }
 
-    await initDB();
-    if (user.role === 'admin') {
-      await checkAndSeedDatabase();
-    }
-    await updateSidebarBadges();
-    setupAppForRole(user);
-  });
+        await initDB();
+        if (user.role === 'admin') {
+          await checkAndSeedDatabase();
+        }
+        await updateSidebarBadges();
+        setupAppForRole(user, getCurrentAccountState());
+      }).catch((err) => {
+        console.warn('Auth transition error:', err);
+      });
+    });
 
-  document.getElementById('btn-logout')?.addEventListener('click', () => {
-    logout();
-  });
+    window.addEventListener('online', () => {
+      recheckCurrentAccountStatus().catch(() => {});
+    });
+  }
+
+  const logoutBtn = document.getElementById('btn-logout');
+  if (logoutBtn && !isAlreadyBound(logoutBtn, 'logoutClickBound')) {
+    logoutBtn.addEventListener('click', async () => {
+      logoutBtn.disabled = true;
+      try {
+        await logout();
+      } finally {
+        logoutBtn.disabled = false;
+      }
+    });
+  }
 }
 
-export function setupAppForRole(user) {
+export function setupAppForRole(user, accountState = getCurrentAccountState()) {
   const loginOverlay = document.getElementById('login-overlay-root');
   const appContainer = document.getElementById('app');
   const searchBar = document.querySelector('.topbar-search');
@@ -381,7 +451,11 @@ export function setupAppForRole(user) {
   const notifDropdown = document.getElementById('notifications-dropdown');
   const quickAddBtn = document.getElementById('btn-quick-add');
 
-  if (!user) {
+  const approvedUser = user && user.status === 'approved' && (user.role === 'admin' || user.role === 'worker')
+    ? user
+    : null;
+
+  if (!approvedUser) {
     if (searchBar) searchBar.style.display = 'none';
     if (notifBtn) notifBtn.style.display = 'none';
     if (quickAddBtn) quickAddBtn.style.display = 'none';
@@ -393,7 +467,7 @@ export function setupAppForRole(user) {
       loginOverlay.classList.remove('hidden');
       import('./pages/login.js').then(({ renderLoginPage, initLoginPage }) => {
         if (getCurrentUser()) return;
-        loginOverlay.innerHTML = renderLoginPage();
+        loginOverlay.innerHTML = renderLoginPage(accountState || getCurrentAccountState());
         initLoginPage();
       });
     }
@@ -401,7 +475,7 @@ export function setupAppForRole(user) {
     return;
   }
 
-  // User is authenticated
+  // User is authenticated and approved
   if (loginOverlay) {
     loginOverlay.classList.add('hidden');
     loginOverlay.innerHTML = '';
@@ -409,15 +483,21 @@ export function setupAppForRole(user) {
   if (appContainer) appContainer.style.display = 'flex';
 
   // Update topbar user pill
+  const displayName = approvedUser.fullName || approvedUser.name || approvedUser.username || 'User';
   const nameEl = document.getElementById('auth-user-name');
+  const roleEl = document.getElementById('auth-user-role');
   const avatarEl = document.getElementById('auth-avatar');
-  if (nameEl) nameEl.textContent = user.name;
+  if (nameEl) nameEl.textContent = displayName;
+  if (roleEl) {
+    roleEl.textContent = approvedUser.role === 'admin' ? 'Admin' : 'Staff';
+    roleEl.className = `auth-role-chip ${approvedUser.role === 'admin' ? 'admin' : 'worker'}`;
+  }
   if (avatarEl) {
-    avatarEl.textContent = (user.name || '?').charAt(0).toUpperCase();
-    avatarEl.style.background = sanitizeCssColor(user.avatarColor);
+    avatarEl.textContent = displayName.charAt(0).toUpperCase();
+    avatarEl.style.background = sanitizeCssColor(approvedUser.avatarColor);
   }
 
-  const isUserAdmin = user.role === 'admin';
+  const isUserAdmin = approvedUser.role === 'admin';
 
   // Restrict global financial search, financial notifications & quick-add strictly to Admins
   if (searchBar) searchBar.style.display = isUserAdmin ? '' : 'none';

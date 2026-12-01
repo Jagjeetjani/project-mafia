@@ -129,11 +129,12 @@ async function loadTasks() {
   };
 
   // If worker, or admin in "my_work" mode: filter only tasks assigned to current user
+  const activeWorkerRef = user?.teamMemberId ?? user?.id ?? user?.uid;
   if (isWorker() && user) {
-    filters.workerId = user.id;
+    filters.workerId = activeWorkerRef;
   } else if (isAdmin()) {
     if (adminViewMode === 'my_work' && user) {
-      filters.workerId = user.id;
+      filters.workerId = activeWorkerRef;
     } else if (adminViewMode === 'team_work' && workerFilter) {
       filters.workerId = workerFilter;
     }
@@ -165,7 +166,7 @@ async function renderTaskStats() {
   const completed = currentTasks.filter(t => t.status === 'completed').length;
   const urgent = currentTasks.filter(t => t.priority === 'urgent' && t.status !== 'completed').length;
 
-  const expenseStats = await getExpenseStats(isAdmin() && adminViewMode === 'team_work' ? null : user?.id);
+  const expenseStats = await getExpenseStats(isAdmin() && adminViewMode === 'team_work' ? null : (user?.teamMemberId ?? user?.id ?? user?.uid));
 
   grid.innerHTML = `
     <div class="stat-card">
@@ -543,8 +544,41 @@ export async function openLogExpenseModal(linkedProjectId = null) {
   if (!overlay || !container) return;
 
   const user = getCurrentUser();
-  const allProjects = await getAll('projectOrders');
-  const allAssignments = await getAll('assignmentOrders');
+  let projectOptions;
+  let assignmentOptions;
+
+  if (isAdmin()) {
+    const [allProjects, allAssignments] = await Promise.all([
+      getAll('projectOrders'),
+      getAll('assignmentOrders')
+    ]);
+    projectOptions = allProjects.map(p => ({
+      id: p.id,
+      displayId: getDisplayId(p),
+      title: p.projectName || p.name || 'Hardware Project'
+    }));
+    assignmentOptions = allAssignments.map(a => ({
+      id: a.id,
+      displayId: getDisplayId(a),
+      title: a.title || 'Creative Order'
+    }));
+  } else {
+    const indexedOrders = await getAll('orderIndex');
+    projectOptions = indexedOrders
+      .filter(item => item.kind === 'project')
+      .map(item => ({
+        id: item.orderId ?? String(item.id).replace(/^prj_/, ''),
+        displayId: getDisplayId({ id: item.orderId ?? item.id, displayId: item.displayId }),
+        title: item.title || 'Hardware Project'
+      }));
+    assignmentOptions = indexedOrders
+      .filter(item => item.kind === 'assignment')
+      .map(item => ({
+        id: item.orderId ?? String(item.id).replace(/^asg_/, ''),
+        displayId: getDisplayId({ id: item.orderId ?? item.id, displayId: item.displayId }),
+        title: item.title || 'Creative Order'
+      }));
+  }
 
   container.innerHTML = `
     <div class="modal-header">
@@ -590,10 +624,10 @@ export async function openLogExpenseModal(linkedProjectId = null) {
             <select class="form-select" name="linkedOrderId">
               <option value="">— Select Order —</option>
               <optgroup label="Hardware Project Orders">
-                ${allProjects.map(p => `<option value="proj_${escapeHtml(p.id)}" ${idsEqual(linkedProjectId, p.id) ? 'selected' : ''}>#${escapeHtml(getDisplayId(p))} — ${escapeHtml(isAdmin() ? (p.projectName || p.name) : (p.projectName || 'Hardware Project'))}</option>`).join('')}
+                ${projectOptions.map(p => `<option value="proj_${escapeHtml(p.id)}" ${idsEqual(linkedProjectId, p.id) ? 'selected' : ''}>#${escapeHtml(p.displayId)} — ${escapeHtml(p.title)}</option>`).join('')}
               </optgroup>
               <optgroup label="Creative & Assignment Orders">
-                ${allAssignments.map(a => `<option value="assign_${escapeHtml(a.id)}">#${escapeHtml(getDisplayId(a))} — ${escapeHtml(a.title)}</option>`).join('')}
+                ${assignmentOptions.map(a => `<option value="assign_${escapeHtml(a.id)}">#${escapeHtml(a.displayId)} — ${escapeHtml(a.title)}</option>`).join('')}
               </optgroup>
             </select>
           </div>
@@ -663,8 +697,9 @@ export async function openLogExpenseModal(linkedProjectId = null) {
       description: form.description.value.trim(),
       billUrl: safeBillUrl,
       status: 'pending', // pending, reimbursed
-      workerId: user?.id || 1,
-      workerName: user?.name || 'Staff',
+      authUid: user?.uid || null,
+      workerId: user?.teamMemberId ?? user?.id ?? user?.uid ?? null,
+      workerName: user?.fullName || user?.name || 'Staff',
       date: getLocalDateString(),
       createdAt: new Date().toISOString()
     };
@@ -1084,6 +1119,7 @@ async function openTaskModal(task = null) {
     const taskData = {
       title: form.title.value.trim(),
       assignedToId: worker ? worker.id : workerId,
+      assignedAuthUid: worker?.authUid || null,
       assignedToName: worker ? worker.name : 'Unknown',
       assignedBy: 'Admin',
       type: form.type.value,

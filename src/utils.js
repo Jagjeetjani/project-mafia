@@ -792,3 +792,61 @@ export function triggerSafePrint(mode = 'page') {
     window.print();
   }
 }
+
+/**
+ * Render windowed pagination controls so large datasets stay compact on desktop and mobile.
+ * Displays first/last pages plus a sliding window around currentPage with ellipsis gaps.
+ */
+export function renderWindowedPagination(container, {
+  currentPage,
+  totalItems,
+  pageSize = 15,
+  itemLabel = 'orders',
+  windowRadius = 2,
+  onPageChange
+}) {
+  if (!container) return;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const safePage = Math.min(Math.max(1, currentPage || 1), totalPages);
+  const start = totalItems > 0 ? (safePage - 1) * pageSize + 1 : 0;
+  const end = Math.min(safePage * pageSize, totalItems);
+
+  const visiblePages = new Set([1, totalPages]);
+  for (let p = safePage - windowRadius; p <= safePage + windowRadius; p++) {
+    if (p >= 1 && p <= totalPages) visiblePages.add(p);
+  }
+  const sortedPages = Array.from(visiblePages).sort((a, b) => a - b);
+
+  const pageTokens = [];
+  for (let i = 0; i < sortedPages.length; i++) {
+    const p = sortedPages[i];
+    if (i > 0 && p - sortedPages[i - 1] > 1) {
+      pageTokens.push('<span class="pagination-ellipsis" aria-hidden="true" style="padding:0 4px; color:var(--text-tertiary); user-select:none;">...</span>');
+    }
+    pageTokens.push(`<button type="button" class="${p === safePage ? 'active' : ''}" data-page="${p}">${p}</button>`);
+  }
+
+  container.innerHTML = `
+    <div class="pagination-info">
+      Showing ${start}–${end} of ${totalItems} ${escapeHtml(itemLabel)}
+    </div>
+    <div class="pagination-controls">
+      <button type="button" ${safePage <= 1 ? 'disabled' : ''} data-page="${safePage - 1}" aria-label="Previous page">
+        <span class="material-icons-round">chevron_left</span>
+      </button>
+      ${totalItems > 0 ? pageTokens.join('') : '<button type="button" class="active" data-page="1">1</button>'}
+      <button type="button" ${safePage >= totalPages || totalItems === 0 ? 'disabled' : ''} data-page="${safePage + 1}" aria-label="Next page">
+        <span class="material-icons-round">chevron_right</span>
+      </button>
+    </div>
+  `;
+
+  container.querySelectorAll('.pagination-controls button[data-page]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const targetPage = parseInt(btn.dataset.page, 10);
+      if (targetPage && targetPage >= 1 && targetPage <= totalPages && targetPage !== safePage && typeof onPageChange === 'function') {
+        onPageChange(targetPage);
+      }
+    });
+  });
+}

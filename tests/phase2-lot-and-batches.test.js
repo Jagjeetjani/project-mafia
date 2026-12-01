@@ -45,8 +45,24 @@ vi.mock('../src/firebase.js', () => ({
     const item = mockCloudStore.get(storeName)?.get(String(id));
     return item ? JSON.parse(JSON.stringify(item)) : null;
   }),
+  cloudGetPath: vi.fn(async () => null),
+  cloudSetPath: vi.fn(async () => null),
+  cloudUpdatePaths: vi.fn(async () => ({})),
+  hasUsernameResolverEndpoint: vi.fn(() => false),
+  resolveUsernameEmailViaBackend: vi.fn(async () => ({ configured: false, email: '' })),
+  initFirebaseAuth: vi.fn(() => null),
+  ensureAuthPersistence: vi.fn(async () => {}),
+  getCurrentFirebaseAuthUser: vi.fn(() => null),
+  waitForInitialAuthUser: vi.fn(async () => null),
+  subscribeAuthState: vi.fn(() => () => {}),
+  firebaseRegisterEmailPassword: vi.fn(),
+  firebaseSignInEmailPassword: vi.fn(),
+  firebaseSignOut: vi.fn(async () => {}),
+  firebaseSendPasswordReset: vi.fn(async () => {}),
+  firebaseDeleteCurrentAuthUser: vi.fn(async () => {}),
   subscribeToStore: vi.fn(() => () => {}),
   unsubscribeAllStores: vi.fn(),
+  unsubscribeAllPaths: vi.fn(),
   isCloudConnected: vi.fn(() => true),
   CLOUD_STORES: [
     'projectOrders', 'materialOrders', 'porterBatches', 'customers',
@@ -89,7 +105,7 @@ vi.mock('idb', () => ({
   }))
 }));
 
-import { setCurrentUser } from '../src/auth.js';
+import { setTestSessionUser as setCurrentUser } from '../src/auth.js';
 import { initDB, add, getAll, getById, batchOrdersIntoLot, resetDbStateForTests } from '../src/db.js';
 import { renderPorterBatches, initPorterBatches } from '../src/pages/porterBatches.js';
 

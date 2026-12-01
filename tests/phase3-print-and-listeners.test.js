@@ -32,7 +32,9 @@ vi.mock('../src/firebase.js', () => ({
     return data;
   }),
   cloudDelete: vi.fn(async (storeName, id) => {
-    cloudMocks.cloudDeleteCalls++;
+    if (storeName !== 'orderIndex' && storeName !== 'teamProfiles') {
+      cloudMocks.cloudDeleteCalls++;
+    }
     mockCloudStore.get(storeName)?.delete(String(id));
   }),
   cloudClear: vi.fn(async (storeName) => {
@@ -54,8 +56,25 @@ vi.mock('../src/firebase.js', () => ({
     const item = mockCloudStore.get(storeName)?.get(String(id));
     return item ? JSON.parse(JSON.stringify(item)) : null;
   }),
-  subscribeToStore: vi.fn(() => () => {}),
+  cloudGetPath: vi.fn(async () => null),
+  cloudSetPath: vi.fn(async () => null),
+  cloudUpdatePaths: vi.fn(async () => ({})),
+  hasUsernameResolverEndpoint: vi.fn(() => false),
+  resolveUsernameEmailViaBackend: vi.fn(async () => ({ configured: false, email: '' })),
+  initFirebaseAuth: vi.fn(() => null),
+  ensureAuthPersistence: vi.fn(async () => { }),
+  getCurrentFirebaseAuthUser: vi.fn(() => null),
+  waitForInitialAuthUser: vi.fn(async () => null),
+  subscribeAuthState: vi.fn(() => () => { }),
+  firebaseRegisterEmailPassword: vi.fn(),
+  firebaseSignInEmailPassword: vi.fn(),
+  firebaseSignOut: vi.fn(async () => { }),
+  firebaseSendPasswordReset: vi.fn(async () => { }),
+  firebaseDeleteCurrentAuthUser: vi.fn(async () => { }),
+  subscribeToStore: vi.fn(() => () => { }),
+  subscribeToPath: vi.fn(() => () => { }),
   unsubscribeAllStores: vi.fn(),
+  unsubscribeAllPaths: vi.fn(),
   isCloudConnected: vi.fn(() => true),
   CLOUD_STORES: [
     'projectOrders', 'materialOrders', 'porterBatches', 'customers',
@@ -104,11 +123,11 @@ vi.mock('chart.js/auto', () => ({
     constructor() {
       chartInstances.count++;
     }
-    destroy() {}
+    destroy() { }
   }
 }));
 
-import { setCurrentUser } from '../src/auth.js';
+import { setTestSessionUser as setCurrentUser } from '../src/auth.js';
 import { add, resetDbStateForTests } from '../src/db.js';
 import {
   renderMaterialOrders, initMaterialOrders, openLotPdfModal,
@@ -158,7 +177,7 @@ describe('Phase 3 — Print CSS & Multi-Page LOT/Invoice/Slip Printing (HIGH-04)
     cloudMocks.cloudDeleteCalls = 0;
     setCurrentUser({ id: 1, username: 'admin', name: 'Owner', role: 'admin' });
     setupShellDom();
-    vi.spyOn(window, 'print').mockImplementation(() => {});
+    vi.spyOn(window, 'print').mockImplementation(() => { });
   });
 
   afterEach(() => {
@@ -449,7 +468,7 @@ describe('Phase 3 — Event Listener Deduplication & Zero Modal Leak (HIGH-07)',
     // 10. Import/Export
     await assertSingleExecution(renderImportExport, initImportExport, async () => {
       const fileInput = document.getElementById('file-project-csv');
-      const clickSpy = vi.spyOn(fileInput, 'click').mockImplementation(() => {});
+      const clickSpy = vi.spyOn(fileInput, 'click').mockImplementation(() => { });
       document.getElementById('import-project-csv').click();
       expect(clickSpy).toHaveBeenCalledTimes(1);
     });

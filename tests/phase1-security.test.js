@@ -2,17 +2,61 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 
+const { mockCloudStore } = vi.hoisted(() => ({
+  mockCloudStore: new Map()
+}));
+
+function resetCloudMock() {
+  mockCloudStore.clear();
+}
+
 // Mock firebase module before importing db/auth so offline unit tests never contact network
 vi.mock('../src/firebase.js', () => ({
   initFirebase: vi.fn(() => ({ app: null, rtdb: null })),
-  cloudSave: vi.fn(async (_s, item) => item),
-  cloudDelete: vi.fn(async () => {}),
-  cloudClear: vi.fn(async () => {}),
-  cloudBulkSave: vi.fn(async () => {}),
-  cloudGetAll: vi.fn(async () => []),
-  cloudGetById: vi.fn(async () => null),
+  initFirebaseAuth: vi.fn(() => null),
+  ensureAuthPersistence: vi.fn(async () => {}),
+  getCurrentFirebaseAuthUser: vi.fn(() => null),
+  waitForInitialAuthUser: vi.fn(async () => null),
+  subscribeAuthState: vi.fn(() => () => {}),
+  firebaseRegisterEmailPassword: vi.fn(),
+  firebaseSignInEmailPassword: vi.fn(),
+  firebaseSignOut: vi.fn(async () => {}),
+  firebaseSendPasswordReset: vi.fn(async () => {}),
+  firebaseDeleteCurrentAuthUser: vi.fn(async () => {}),
+  cloudSave: vi.fn(async (storeName, item) => {
+    if (!mockCloudStore.has(storeName)) mockCloudStore.set(storeName, new Map());
+    mockCloudStore.get(storeName).set(String(item.id), JSON.parse(JSON.stringify(item)));
+    return item;
+  }),
+  cloudDelete: vi.fn(async (storeName, id) => {
+    mockCloudStore.get(storeName)?.delete(String(id));
+  }),
+  cloudClear: vi.fn(async (storeName) => {
+    mockCloudStore.set(storeName, new Map());
+  }),
+  cloudBulkSave: vi.fn(async (storeName, items) => {
+    if (!mockCloudStore.has(storeName)) mockCloudStore.set(storeName, new Map());
+    for (const item of items) {
+      mockCloudStore.get(storeName).set(String(item.id), JSON.parse(JSON.stringify(item)));
+    }
+  }),
+  cloudGetAll: vi.fn(async (storeName) => {
+    const map = mockCloudStore.get(storeName);
+    return map ? Array.from(map.values()).map(v => JSON.parse(JSON.stringify(v))) : [];
+  }),
+  cloudGetById: vi.fn(async (storeName, id) => {
+    const item = mockCloudStore.get(storeName)?.get(String(id));
+    return item ? JSON.parse(JSON.stringify(item)) : null;
+  }),
+  cloudGetPath: vi.fn(async () => null),
+  cloudSetPath: vi.fn(async () => null),
+  cloudUpdatePaths: vi.fn(async () => ({})),
+  hasUsernameResolverEndpoint: vi.fn(() => true),
+  resolveUsernameEmailViaBackend: vi.fn(async () => ({ configured: true, email: '' })),
   subscribeToStore: vi.fn(() => () => {}),
+  subscribeToPath: vi.fn(() => () => {}),
   unsubscribeAllStores: vi.fn(),
+  unsubscribeAllPaths: vi.fn(),
   isCloudConnected: vi.fn(() => false),
   CLOUD_STORES: [
     'projectOrders', 'materialOrders', 'porterBatches', 'customers',
@@ -21,7 +65,7 @@ vi.mock('../src/firebase.js', () => ({
   ]
 }));
 
-// Mock idb so db.js can run offline in jsdom cleanly without IndexedDB globals
+// Mock idb so db.js can run cleanly in jsdom without native IndexedDB globals
 vi.mock('idb', () => ({
   openDB: vi.fn(async () => ({
     getAll: async () => [],
@@ -36,8 +80,16 @@ vi.mock('idb', () => ({
 }));
 
 import { escapeHtml, sanitizeUrl, sanitizeCssColor, showToast, showUndoToast, showConfirm } from '../src/utils.js';
-import { hashPin, verifyPin, getCurrentUser, setCurrentUser, authenticate, resetLoginAttempts, getLockoutRemainingMs } from '../src/auth.js';
-import { getAllowedStoresForSession, isStoreAllowedForSession, getAll, add, remove } from '../src/db.js';
+import {
+  validateUsername,
+  validatePasswordStrength,
+  signInWithIdentifier,
+  getCurrentUser,
+  setTestSessionUser,
+  resetLoginAttempts,
+  getLockoutRemainingMs
+} from '../src/auth.js';
+import { getAllowedStoresForSession, isStoreAllowedForSession, getAll, add, remove, resetDbStateForTests } from '../src/db.js';
 import { renderTeamPage, initTeamPage } from '../src/pages/team.js';
 import { renderWorkPortal, initWorkPortal, openLogExpenseModal, openTeamExpensesModal } from '../src/pages/workPortal.js';
 import { setupAppForRole } from '../src/main.js';
@@ -55,14 +107,13 @@ describe('Phase 1 — XSS & URL Sanitization (CRIT-04)', () => {
   it('blocks dangerous URL schemes and permits only http/https (or image data when allowed)', () => {
     expect(sanitizeUrl('javascript:alert(1)')).toBe('');
     expect(sanitizeUrl('  JaVaScRiPt:alert(1)')).toBe('');
-    expect(sanitizeUrl("java\tscript:alert(1)")).toBe('');
+    expect(sanitizeUrl('java\tscript:alert(1)')).toBe('');
     expect(sanitizeUrl('data:text/html,<script>alert(1)</script>')).toBe('');
     expect(sanitizeUrl('vbscript:msgbox(1)')).toBe('');
     expect(sanitizeUrl('//evil.example.com/phish')).toBe('');
     expect(sanitizeUrl('https://drive.google.com/file/d/123')).toBe('https://drive.google.com/file/d/123');
     expect(sanitizeUrl('http://localhost:5173/test')).toBe('http://localhost:5173/test');
 
-    // QR base64 data URI blocked unless allowDataImage is explicit
     const qrSample = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
     expect(sanitizeUrl(qrSample)).toBe('');
     expect(sanitizeUrl(qrSample, { allowDataImage: true })).toBe(qrSample);
@@ -92,58 +143,57 @@ describe('Phase 1 — XSS & URL Sanitization (CRIT-04)', () => {
   });
 });
 
-describe('Phase 1 — Auth, Salted PIN Hashing & Rate Limiting (CRIT-02)', () => {
+describe('Phase 1/6 — Session Integrity, Input Validation & Sign-In Rate Limiting', () => {
   beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
+    resetCloudMock();
+    resetDbStateForTests();
+    setTestSessionUser(null);
     resetLoginAttempts();
   });
 
-  it('hashes PIN with random salt and verifies securely', async () => {
-    const hashA = await hashPin('4921');
-    const hashB = await hashPin('4921');
-    expect(hashA.startsWith('sha256$')).toBe(true);
-    expect(hashA).not.toBe(hashB); // unique salts
-    expect(hashA).not.toContain('4921');
-    expect(await verifyPin('4921', hashA)).toBe(true);
-    expect(await verifyPin('0000', hashA)).toBe(false);
-    // Legacy plaintext read-only check still supported without mutation
-    expect(await verifyPin('1234', null, '1234')).toBe(true);
+  it('validates usernames safely (no periods/spaces) and enforces strong password rules', () => {
+    expect(validateUsername('Rahul_Sharma').valid).toBe(true);
+    expect(validateUsername('Rahul_Sharma').normalized).toBe('rahul_sharma');
+    expect(validateUsername('bad.user').valid).toBe(false);
+    expect(validateUsername('ab').valid).toBe(false);
+
+    expect(validatePasswordStrength('short1').valid).toBe(false);
+    expect(validatePasswordStrength('12345678').valid).toBe(false);
+    expect(validatePasswordStrength('Secret99').valid).toBe(true);
   });
 
-  it('validates session schema in getCurrentUser and never stores secrets in localStorage', () => {
-    localStorage.setItem('pm_auth_user', JSON.stringify({ id: 99, username: 'hacker', role: 'superadmin' }));
+  it('never trusts localStorage pm_auth_user and never stores secrets in localStorage', () => {
+    localStorage.setItem('pm_auth_user', JSON.stringify({ id: 99, username: 'hacker', role: 'admin', status: 'approved' }));
     expect(getCurrentUser()).toBeNull();
 
-    localStorage.setItem('pm_auth_user', JSON.stringify({ role: 'admin' }));
-    expect(getCurrentUser()).toBeNull();
-
-    setCurrentUser({ id: 1, username: 'admin', name: 'Owner', role: 'admin', pin: 'secret', pinHash: 'sha256$x$y' });
-    const storedRaw = localStorage.getItem('pm_auth_user');
-    expect(storedRaw).not.toContain('secret');
-    expect(storedRaw).not.toContain('sha256');
+    setTestSessionUser({ id: 1, uid: 'uid_1', username: 'admin', name: 'Owner', role: 'admin', status: 'approved' });
+    expect(localStorage.getItem('pm_auth_user')).toBeNull();
     expect(getCurrentUser()?.role).toBe('admin');
   });
 
-  it('locks out user after 5 failed PIN attempts', async () => {
-    // Seed a single test team member into localStorage-free mock via auth path?
-    // Wait: authenticate calls getAll('teamMembers'), allowed pre-auth -> test with 5 attempts against username
+  it('throttles repeated failed sign-in attempts per identifier', async () => {
     for (let i = 0; i < 4; i++) {
-      await expect(authenticate('rahul', '9999')).rejects.toThrow('Invalid username or PIN');
+      await expect(signInWithIdentifier('rahul_staff', 'WrongPass1!')).rejects.toThrow('Invalid email/username or password');
     }
-    await expect(authenticate('rahul', '9999')).rejects.toThrow(/locked/i);
-    expect(getLockoutRemainingMs('rahul')).toBeGreaterThan(0);
-    await expect(authenticate('rahul', '1234')).rejects.toThrow(/Too many failed attempts/i);
+    await expect(signInWithIdentifier('rahul_staff', 'WrongPass1!')).rejects.toThrow(/paused|locked/i);
+    expect(getLockoutRemainingMs('rahul_staff')).toBeGreaterThan(0);
+    await expect(signInWithIdentifier('rahul_staff', 'ValidPass1!')).rejects.toThrow(/Too many failed/i);
   });
 });
 
-describe('Phase 1 — Pre-Auth Sync Gating & Role-Scoped Store Enforcement (CRIT-01, CRIT-03)', () => {
+describe('Phase 1/6 — Pre-Auth Sync Gating & Role-Scoped Store Enforcement (CRIT-01, CRIT-03)', () => {
   beforeEach(() => {
     localStorage.clear();
+    resetCloudMock();
+    resetDbStateForTests();
+    setTestSessionUser(null);
   });
 
-  it('blocks access to business & financial stores when unauthenticated', async () => {
-    expect(getAllowedStoresForSession()).toEqual(['teamMembers']);
+  it('blocks access to ALL stores when unauthenticated (zero pre-auth cache reads)', async () => {
+    expect(getAllowedStoresForSession()).toEqual([]);
+    expect(isStoreAllowedForSession('teamMembers')).toBe(false);
     expect(isStoreAllowedForSession('invoices')).toBe(false);
     expect(isStoreAllowedForSession('customers')).toBe(false);
     expect(isStoreAllowedForSession('projectOrders')).toBe(false);
@@ -153,55 +203,55 @@ describe('Phase 1 — Pre-Auth Sync Gating & Role-Scoped Store Enforcement (CRIT
     await expect(remove('projectOrders', 1)).rejects.toThrow(/Unauthorized/i);
   });
 
-  it('blocks workers from reading or mutating confidential Admin stores', async () => {
-    setCurrentUser({ id: 2, username: 'rahul', name: 'Rahul', role: 'worker' });
+  it('blocks approved workers from reading or mutating confidential Admin stores', async () => {
+    setTestSessionUser({ id: 2, uid: 'uid_worker_2', username: 'rahul', name: 'Rahul', role: 'worker', status: 'approved' });
 
     const workerStores = getAllowedStoresForSession();
     expect(workerStores).not.toContain('invoices');
     expect(workerStores).not.toContain('customers');
+    expect(workerStores).not.toContain('catalog');
     expect(workerStores).not.toContain('materialOrders');
     expect(workerStores).not.toContain('porterBatches');
+    expect(workerStores).toContain('teamProfiles');
+    expect(workerStores).toContain('orderIndex');
 
     expect(await getAll('invoices')).toEqual([]);
     await expect(add('invoices', { total: 500 })).rejects.toThrow(/Unauthorized/i);
   });
 
-  it('grants Admin access to all 11 cloud stores', () => {
-    setCurrentUser({ id: 1, username: 'admin', name: 'Admin', role: 'admin' });
+  it('grants Admin access to all 11 business cloud stores', () => {
+    setTestSessionUser({ id: 1, uid: 'uid_admin_1', username: 'admin', name: 'Admin', role: 'admin', status: 'approved' });
     const adminStores = getAllowedStoresForSession();
     expect(adminStores).toHaveLength(11);
     expect(adminStores).toContain('invoices');
     expect(adminStores).toContain('customers');
   });
 
-  it('never renders plaintext PINs or data-pin attributes inside team table DOM', async () => {
+  it('never renders secrets, PINs, or unescaped HTML inside Team Access DOM', async () => {
+    setTestSessionUser({ id: 1, uid: 'uid_admin_1', username: 'admin', name: 'Admin', role: 'admin', status: 'approved' });
     document.body.innerHTML = `<div id="app">${renderTeamPage()}</div>`;
-    setCurrentUser({ id: 1, username: 'admin', name: 'Admin', role: 'admin' });
-    // Populate one member with legacy pin & one with hash
     await add('teamMembers', {
       id: 10,
-      username: 'tester<img src=x onerror=alert(1)>',
+      authUid: 'uid_tester',
+      username: 'tester_xss',
       name: 'Tester<b>XSS</b>',
       role: 'worker',
-      specialty: 'QA',
-      pin: '8426',
-      pinHash: 'sha256$salt$deadbeef'
+      specialty: 'QA'
     });
     await initTeamPage();
-    const html = document.getElementById('team-tbody').innerHTML;
+    const html = document.getElementById('team-table-body').innerHTML;
     expect(html).not.toContain('data-pin');
-    expect(html).not.toContain('8426');
-    expect(document.querySelectorAll('#team-tbody img, #team-tbody b').length).toBe(0);
+    expect(html).not.toContain('pinHash');
+    expect(document.querySelectorAll('#team-table-body img, #team-table-body b').length).toBe(0);
   });
 });
 
 describe('Phase 1 — CSP & Static HTML Compliance (MED-04)', () => {
-  it('enforces CSP script-src self and removes inline scripts & inline event attributes', () => {
+  it('enforces CSP script-src self and removes inline scripts, inline events & default PIN 1234', () => {
     const html = fs.readFileSync(path.resolve('index.html'), 'utf8');
     expect(html).toContain('http-equiv="Content-Security-Policy"');
     expect(html).toContain("script-src 'self'");
     expect(html).not.toContain("'unsafe-eval'");
-    // Only external module script should exist in index.html
     const scriptTags = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || [];
     expect(scriptTags.length).toBe(1);
     expect(scriptTags[0]).toContain('src="/src/main.js"');
@@ -209,33 +259,36 @@ describe('Phase 1 — CSP & Static HTML Compliance (MED-04)', () => {
     const loginSrc = fs.readFileSync(path.resolve('src/pages/login.js'), 'utf8');
     expect(loginSrc).not.toMatch(/\sonsubmit\s*=/i);
     expect(loginSrc).not.toContain('1234');
+    expect(loginSrc).not.toContain('pin-pad');
+    expect(loginSrc).not.toContain('staff-card');
   });
 });
 
 describe('Phase 1 — Worker RBAC UI & WorkPortal Sanitization (CRIT-03, CRIT-04)', () => {
   beforeEach(() => {
     localStorage.clear();
+    resetCloudMock();
+    resetDbStateForTests();
+    setTestSessionUser(null);
   });
 
-  it('hides topbar global search, notifications, and quick-add for Workers via setupAppForRole', async () => {
+  it('hides topbar global search, notifications, and quick-add for Workers via setupAppForRole', () => {
     const rawHtml = fs.readFileSync(path.resolve('index.html'), 'utf8');
     const bodyMatch = rawHtml.match(/<body>([\s\S]*)<\/body>/i);
     document.body.innerHTML = bodyMatch ? bodyMatch[1] : '';
 
-    // Prevent jsdom unimplemented scrollTo error
     window.scrollTo = vi.fn();
 
-    const workerUser = { id: 2, username: 'rahul', name: 'Rahul', role: 'worker' };
-    setCurrentUser(workerUser);
+    const workerUser = { id: 2, uid: 'uid_worker_2', username: 'rahul', name: 'Rahul', role: 'worker', status: 'approved' };
+    setTestSessionUser(workerUser);
     setupAppForRole(workerUser);
 
     expect(document.querySelector('.topbar-search').style.display).toBe('none');
     expect(document.getElementById('btn-notifications').style.display).toBe('none');
     expect(document.getElementById('btn-quick-add').style.display).toBe('none');
 
-    // Now test Admin restores visibility
-    const adminUser = { id: 1, username: 'admin', name: 'Admin', role: 'admin' };
-    setCurrentUser(adminUser);
+    const adminUser = { id: 1, uid: 'uid_admin_1', username: 'admin', name: 'Admin', role: 'admin', status: 'approved' };
+    setTestSessionUser(adminUser);
     setupAppForRole(adminUser);
 
     expect(document.querySelector('.topbar-search').style.display).toBe('');
@@ -243,20 +296,20 @@ describe('Phase 1 — Worker RBAC UI & WorkPortal Sanitization (CRIT-03, CRIT-04
     expect(document.getElementById('btn-quick-add').style.display).toBe('');
   });
 
-  it('sanitizes XSS tasks, javascript: deliverables/receipts, and redacts client names in Worker expense modal', async () => {
+  it('sanitizes XSS tasks, javascript: links, and redacts client names via orderIndex in Worker expense modal', async () => {
     document.body.innerHTML = `
       <div id="page-container"></div>
       <div id="modal-overlay" class="hidden"><div id="modal-container"></div></div>
       <div id="toast-container"></div>
     `;
 
-    // First create project & evil task as Admin
-    setCurrentUser({ id: 1, username: 'admin', name: 'Admin', role: 'admin' });
+    setTestSessionUser({ id: 1, uid: 'uid_admin_1', username: 'admin', name: 'Admin', role: 'admin', status: 'approved' });
     await add('projectOrders', { id: 50, name: 'Secret Customer Name', projectName: 'Smart Radar' });
     await add('workTasks', {
       id: 77,
       title: 'Assemble <img src=x onerror=alert(1)>',
       assignedToId: 2,
+      assignedAuthUid: 'uid_worker_2',
       assignedToName: 'Rahul',
       status: 'in_progress',
       referenceLinks: ['javascript:alert(1)', 'https://github.com/example/repo'],
@@ -266,6 +319,7 @@ describe('Phase 1 — Worker RBAC UI & WorkPortal Sanitization (CRIT-03, CRIT-04
     await add('staffExpenses', {
       id: 88,
       workerId: 2,
+      authUid: 'uid_worker_2',
       workerName: 'Rahul',
       amount: 120,
       category: 'Components',
@@ -275,8 +329,8 @@ describe('Phase 1 — Worker RBAC UI & WorkPortal Sanitization (CRIT-03, CRIT-04
       date: '2026-03-10'
     });
 
-    // Switch to Worker
-    setCurrentUser({ id: 2, username: 'rahul', name: 'Rahul', role: 'worker' });
+    resetDbStateForTests();
+    setTestSessionUser({ id: 2, uid: 'uid_worker_2', teamMemberId: 2, username: 'rahul', name: 'Rahul', role: 'worker', status: 'approved' });
     document.getElementById('page-container').innerHTML = renderWorkPortal();
     await initWorkPortal();
 
@@ -287,13 +341,11 @@ describe('Phase 1 — Worker RBAC UI & WorkPortal Sanitization (CRIT-03, CRIT-04
     expect(renderedLinks[0].href).toBe('https://github.com/example/repo');
     expect(document.querySelectorAll('#tasks-container img, #tasks-container script').length).toBe(0);
 
-    // Check Worker expense modal does not expose customer personal name
     await openLogExpenseModal();
     const selectText = document.querySelector('#log-expense-form select[name="linkedOrderId"]').textContent;
     expect(selectText).toContain('Smart Radar');
     expect(selectText).not.toContain('Secret Customer Name');
 
-    // Check Worker team expenses view neutralizes javascript: billUrl and SVG XSS
     await openTeamExpensesModal(null);
     const modalHtml = document.getElementById('modal-container').innerHTML;
     expect(modalHtml).not.toContain('javascript:');

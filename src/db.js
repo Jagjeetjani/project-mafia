@@ -17,6 +17,7 @@ import {
   unsubscribeAllStores,
   CLOUD_STORES
 } from './firebase.js';
+import { getSessionSnapshot } from './sessionStore.js';
 import { normalizeId, idsEqual, getDisplayId, round2, getLocalDateString, findCatalogMatch } from './utils.js';
 
 let _defaultCatalogPromise = null;
@@ -39,7 +40,20 @@ async function getDefaultProjectRecipes() {
 const memoryCache = new Map();
 const initializedStores = new Set();
 const cloudVerifiedStores = new Set();
+const storeMutationVersion = new Map();
 let flushOfflinePromise = null;
+let pendingReflush = false;
+let reconnectSyncPromise = null;
+let pendingReconnectRetry = false;
+let reconnectListenersBound = false;
+
+function getStoreVersion(storeName) {
+  return storeMutationVersion.get(storeName) || 0;
+}
+
+function bumpStoreVersion(storeName) {
+  storeMutationVersion.set(storeName, getStoreVersion(storeName) + 1);
+}
 
 export function isStoreCloudVerified(storeName) {
   return cloudVerifiedStores.has(storeName);
@@ -90,21 +104,19 @@ function getNextDisplayId(items = []) {
   return maxDisplay + 1;
 }
 
-const PRE_AUTH_STORES = ['teamMembers'];
-const WORKER_STORES = ['teamMembers', 'workTasks', 'staffExpenses', 'projectOrders', 'assignmentOrders'];
+const PRE_AUTH_STORES = [];
+const SUPPORT_CLOUD_STORES = ['teamProfiles', 'orderIndex'];
+const ALL_SYNC_STORES = [...CLOUD_STORES, ...SUPPORT_CLOUD_STORES];
+const WORKER_STORES = ['teamProfiles', 'workTasks', 'staffExpenses', 'orderIndex'];
 
 function getSessionRole() {
-  try {
-    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('pm_auth_user') : null;
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (parsed && (parsed.role === 'admin' || parsed.role === 'worker')) {
-      return parsed.role;
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  const s = getSessionSnapshot();
+  return s ? s.role : null;
+}
+
+function getSessionUid() {
+  const s = getSessionSnapshot();
+  return s ? String(s.uid || s.id || '') : null;
 }
 
 export function getAllowedStoresForSession(roleOverride = undefined) {
@@ -115,19 +127,22 @@ export function getAllowedStoresForSession(roleOverride = undefined) {
 }
 
 export function isStoreAllowedForSession(storeName) {
-  return getAllowedStoresForSession().includes(storeName);
+  const role = getSessionRole();
+  if (role === 'admin') return ALL_SYNC_STORES.includes(storeName);
+  if (role === 'worker') return WORKER_STORES.includes(storeName);
+  return false;
 }
 
 // === Local IndexedDB Offline Storage & Sync Queue ===
 const DB_NAME = 'project-mafia-offline-db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 let localDbPromise = null;
 export function getLocalDB() {
   if (!localDbPromise) {
     localDbPromise = openDB(DB_NAME, DB_VERSION, {
       upgrade(db) {
-        CLOUD_STORES.forEach(storeName => {
+        ALL_SYNC_STORES.forEach(storeName => {
           if (!db.objectStoreNames.contains(storeName)) {
             db.createObjectStore(storeName, { keyPath: 'id' });
           }
@@ -137,6 +152,9 @@ export function getLocalDB() {
         }
         if (!db.objectStoreNames.contains('_trash')) {
           db.createObjectStore('_trash', { keyPath: 'trashId', autoIncrement: true });
+        }
+        if (!db.objectStoreNames.contains('_authMeta')) {
+          db.createObjectStore('_authMeta', { keyPath: 'uid' });
         }
       }
     });
@@ -189,15 +207,147 @@ export async function loadFromLocalStore(storeName) {
   }
 }
 
-export async function queueOfflineAction(action, storeName, data) {
+export async function saveAuthMeta(uidOrProfile, maybeProfile = null) {
+  const profile = maybeProfile || (typeof uidOrProfile === 'object' ? uidOrProfile : null);
+  const uid = typeof uidOrProfile === 'string' || typeof uidOrProfile === 'number'
+    ? String(uidOrProfile)
+    : (profile?.uid ? String(profile.uid) : '');
+  if (!uid || !profile) return;
   try {
     const db = await getLocalDB();
+    if (!db.objectStoreNames.contains('_authMeta')) return;
+    // Strip any forbidden secrets defensively before caching non-secret profile metadata offline
+    const safeProfile = {
+      uid: String(uid),
+      email: profile.email || '',
+      username: profile.username || '',
+      fullName: profile.fullName || profile.name || '',
+      name: profile.name || profile.fullName || profile.username || '',
+      role: profile.role === 'admin' || profile.role === 'worker' ? profile.role : null,
+      status: profile.status || 'pending',
+      teamMemberId: profile.teamMemberId ?? profile.id ?? String(uid),
+      specialty: profile.specialty || '',
+      avatarColor: profile.avatarColor || '#6366f1',
+      active: profile.active !== false
+    };
+    await db.put('_authMeta', { uid: String(uid), profile: safeProfile, updatedAt: new Date().toISOString() });
+  } catch (e) {
+    console.warn('saveAuthMeta warning:', e);
+  }
+}
+
+export async function syncLocalRecordAfterAtomicCommit(storeName, record) {
+  if (!record || record.id === undefined || record.id === null) return;
+  if (!isStoreAllowedForSession(storeName)) return;
+  const copy = JSON.parse(JSON.stringify(record));
+  bumpStoreVersion(storeName);
+  const items = memoryCache.get(storeName) || [];
+  const idx = items.findIndex(i => idsEqual(i.id, copy.id));
+  if (idx !== -1) {
+    items[idx] = copy;
+  } else {
+    items.push(copy);
+  }
+  memoryCache.set(storeName, items);
+  await saveToLocalStore(storeName, copy);
+}
+
+export async function loadAuthMeta(uid) {
+  if (!uid) return null;
+  try {
+    const db = await getLocalDB();
+    if (!db.objectStoreNames.contains('_authMeta')) return null;
+    const rec = await db.get('_authMeta', String(uid));
+    if (!rec || rec.uid !== String(uid) || !rec.profile) return null;
+    return rec.profile;
+  } catch {
+    return null;
+  }
+}
+
+export async function clearAuthMeta() {
+  try {
+    const db = await getLocalDB();
+    if (db.objectStoreNames.contains('_authMeta')) {
+      await db.clear('_authMeta');
+    }
+  } catch {
+    // ignore auth meta clear errors
+  }
+}
+
+export async function getLastActiveMetaUid() {
+  try {
+    const db = await getLocalDB();
+    if (!db.objectStoreNames.contains('_authMeta')) return null;
+    const all = await db.getAll('_authMeta');
+    return all?.[0]?.uid ? String(all[0].uid) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getPendingSyncQueue(ownerUidOverride = undefined) {
+  try {
+    const db = await getLocalDB();
+    const activeUid = ownerUidOverride !== undefined ? ownerUidOverride : getSessionUid();
+    if (!activeUid) return [];
+    const queue = await db.getAll('_syncQueue');
+    return (queue || [])
+      .filter(entry => entry && (!entry.ownerUid || String(entry.ownerUid) === String(activeUid)))
+      .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+  } catch {
+    return [];
+  }
+}
+
+async function overlayPendingSyncQueue(storeName, baseItems = [], preloadedQueue = null) {
+  const queue = preloadedQueue || await getPendingSyncQueue();
+  const activeUid = getSessionUid();
+  const storeQueue = queue.filter(entry =>
+    entry &&
+    entry.storeName === storeName &&
+    (!entry.ownerUid || (activeUid && String(entry.ownerUid) === String(activeUid)))
+  );
+  const result = Array.isArray(baseItems) ? JSON.parse(JSON.stringify(baseItems)) : [];
+  if (storeQueue.length === 0) return result;
+
+  for (const entry of storeQueue) {
+    if (entry.action === 'save' && entry.data && entry.data.id !== undefined && entry.data.id !== null) {
+      const idx = result.findIndex(item => idsEqual(item.id, entry.data.id));
+      const itemCopy = JSON.parse(JSON.stringify(entry.data));
+      if (idx !== -1) {
+        result[idx] = itemCopy;
+      } else {
+        result.push(itemCopy);
+      }
+    } else if (entry.action === 'delete' && entry.data?.id !== undefined && entry.data?.id !== null) {
+      const targetId = entry.data.id;
+      for (let i = result.length - 1; i >= 0; i--) {
+        if (idsEqual(result[i].id, targetId)) {
+          result.splice(i, 1);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+export async function queueOfflineAction(action, storeName, data) {
+  try {
+    const ownerUid = getSessionUid();
+    if (!ownerUid) return;
+    const db = await getLocalDB();
     const targetId = data?.id;
-    // Coalesce stale pending actions for the same record in this store
+    // Coalesce stale pending actions ONLY for the same user + same record in this store
     if (targetId !== undefined && targetId !== null) {
       const existingQueue = await db.getAll('_syncQueue');
       for (const entry of existingQueue) {
-        if (entry.storeName === storeName && idsEqual(entry.data?.id, targetId)) {
+        if (
+          entry.storeName === storeName &&
+          idsEqual(entry.data?.id, targetId) &&
+          (!entry.ownerUid || String(entry.ownerUid) === ownerUid)
+        ) {
           await db.delete('_syncQueue', entry.queueId);
         }
       }
@@ -205,45 +355,73 @@ export async function queueOfflineAction(action, storeName, data) {
     await db.add('_syncQueue', {
       action,
       storeName,
+      ownerUid,
       data: data ? JSON.parse(JSON.stringify(data)) : data,
       timestamp: Date.now()
     });
+    if (flushOfflinePromise) pendingReflush = true;
   } catch (e) {
     console.warn('Sync queue error:', e);
   }
 }
 
 export async function flushOfflineQueue() {
-  if (flushOfflinePromise) return flushOfflinePromise;
+  if (flushOfflinePromise) {
+    pendingReflush = true;
+    return flushOfflinePromise;
+  }
 
   flushOfflinePromise = (async () => {
+    let totalFlushed = 0;
+    const touchedStores = new Set();
     try {
       const db = await getLocalDB();
-      const queue = await db.getAll('_syncQueue');
-      if (!queue || queue.length === 0) return 0;
+      do {
+        pendingReflush = false;
+        const activeSession = getSessionSnapshot();
+        const activeUid = activeSession ? String(activeSession.uid || activeSession.id || '') : null;
+        if (!activeSession || !activeUid || activeSession.status !== 'approved') break;
 
-      // Sort chronologically so coalesced operations execute in timestamp order
-      queue.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+        const queue = await db.getAll('_syncQueue');
+        if (!queue || queue.length === 0) break;
 
-      let flushed = 0;
-      for (const item of queue) {
-        try {
-          if (item.action === 'save' && item.data) {
-            await cloudSave(item.storeName, item.data);
-          } else if (item.action === 'delete' && item.data?.id !== undefined && item.data?.id !== null) {
-            await cloudDelete(item.storeName, item.data.id);
+        // Sort chronologically and isolate strictly to active approved account UID
+        queue.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+        let stoppedOffline = false;
+        for (const item of queue) {
+          if (item.ownerUid && String(item.ownerUid) !== activeUid) continue;
+          if (!isStoreAllowedForSession(item.storeName)) continue;
+          try {
+            if (item.action === 'save' && item.data) {
+              await cloudSave(item.storeName, item.data);
+              await syncDerivedPublicIndexes(item.storeName, item.data, false);
+            } else if (item.action === 'delete' && item.data?.id !== undefined && item.data?.id !== null) {
+              await cloudDelete(item.storeName, item.data.id);
+              await syncDerivedPublicIndexes(item.storeName, item.data, true);
+            }
+            await db.delete('_syncQueue', item.queueId);
+            touchedStores.add(item.storeName);
+            totalFlushed++;
+          } catch (err) {
+            console.warn('Could not flush item:', item, err);
+            stoppedOffline = true;
+            break; // Stop immediately if network is still offline/unreachable
           }
-          await db.delete('_syncQueue', item.queueId);
-          flushed++;
-        } catch (err) {
-          console.warn('Could not flush item:', item, err);
-          break; // Stop if network still offline
+        }
+        if (stoppedOffline) break;
+      } while (pendingReflush);
+
+      if (totalFlushed > 0 && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('pm-badges-dirty'));
+        for (const storeName of touchedStores) {
+          window.dispatchEvent(new CustomEvent('cloud-data-changed', { detail: { storeName, flushed: true } }));
         }
       }
-      return flushed;
+      return totalFlushed;
     } catch (e) {
       console.warn('Flush offline queue error:', e);
-      return 0;
+      return totalFlushed;
     } finally {
       flushOfflinePromise = null;
     }
@@ -295,77 +473,84 @@ export async function restoreFromTrash(trashRecordId) {
   }
 }
 
-/**
- * Initialize Cloud Database and establish real-time listeners scoped by current authenticated role.
- * Boots from local IndexedDB for zero latency, then syncs allowed stores with Firebase Cloud.
- */
-export async function initDB(storesOverride = null) {
-  const targetStores = (Array.isArray(storesOverride) && storesOverride.length > 0)
-    ? storesOverride
-    : getAllowedStoresForSession();
-  const storesToInit = targetStores.filter(s => CLOUD_STORES.includes(s) && !initializedStores.has(s));
-
-  if (storesToInit.length === 0) return true;
-
-  // 1. Instant boot from local IndexedDB (scoped to allowed stores)
-  await Promise.all(
-    storesToInit.map(async (storeName) => {
-      try {
-        const localItems = await loadFromLocalStore(storeName);
-        if (localItems && localItems.length > 0) {
-          memoryCache.set(storeName, localItems);
-        }
-      } catch (e) {
-        console.warn('Local store prefetch error:', e);
-      }
-    })
-  );
-
-  initFirebase();
-
-  // 2. Connect to Firebase Cloud and sync allowed stores
-  await Promise.all(
-    storesToInit.map(async (storeName) => {
-      try {
-        const items = await cloudGetAll(storeName);
-        cloudVerifiedStores.add(storeName);
-        if (items && items.length > 0) {
-          memoryCache.set(storeName, items);
-          bulkSaveToLocalStore(storeName, items).catch(() => {});
-        } else if (!memoryCache.has(storeName)) {
-          memoryCache.set(storeName, []);
-        }
-
-        // Real-time listener: any device changes data -> all devices update immediately
-        subscribeToStore(storeName, (updatedItems) => {
-          if (!isStoreAllowedForSession(storeName)) return;
-          memoryCache.set(storeName, updatedItems);
-          bulkSaveToLocalStore(storeName, updatedItems).catch(() => {});
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(
-              new CustomEvent('cloud-data-changed', {
-                detail: { storeName, count: updatedItems.length }
-              })
-            );
-          }
-        });
-        initializedStores.add(storeName);
-      } catch (err) {
-        console.warn(`Error loading cloud store ${storeName}:`, err);
-        if (!memoryCache.has(storeName)) {
-          memoryCache.set(storeName, []);
+async function syncDerivedIndexRecords(targetStore, indexItems, isDelete = false) {
+  if (!isStoreAllowedForSession(targetStore) || !Array.isArray(indexItems) || indexItems.length === 0) return;
+  try {
+    const cached = memoryCache.get(targetStore) || [];
+    if (!isDelete) {
+      const map = new Map(cached.map(i => [String(i.id), i]));
+      for (const item of indexItems) map.set(String(item.id), item);
+      memoryCache.set(targetStore, Array.from(map.values()));
+      await bulkSaveToLocalStore(targetStore, indexItems).catch(() => {});
+      for (const item of indexItems) {
+        try {
+          await cloudSave(targetStore, item);
+        } catch {
+          // Best-effort derived index sync; reconciles on admin reconnect
         }
       }
-    })
-  );
-
-  // Auto-flush any pending offline queue if online and authenticated
-  if (getSessionRole()) {
-    flushOfflineQueue().catch(() => {});
+    } else {
+      const delIds = new Set(indexItems.map(i => String(i.id)));
+      memoryCache.set(targetStore, cached.filter(i => !delIds.has(String(i.id))));
+      for (const item of indexItems) {
+        await deleteFromLocalStore(targetStore, item.id).catch(() => {});
+        try {
+          await cloudDelete(targetStore, item.id);
+        } catch {
+          // Best-effort derived index delete
+        }
+      }
+    }
+  } catch {
+    // Non-blocking derived index update
   }
+}
 
-  // Seed default catalog & project recipes ONLY when cloud actually verified the store is empty
-  if (storesToInit.includes('catalog') && cloudVerifiedStores.has('catalog')) {
+async function syncDerivedPublicIndexes(sourceStore, records, isDelete = false) {
+  if (getSessionRole() !== 'admin') return;
+  const list = Array.isArray(records) ? records.filter(Boolean) : [records].filter(Boolean);
+  if (list.length === 0) return;
+
+  const now = new Date().toISOString();
+  if (sourceStore === 'projectOrders') {
+    const mapped = list.map((p) => ({
+      id: `prj_${String(p.id)}`,
+      orderId: p.id,
+      displayId: getDisplayId(p),
+      kind: 'project',
+      title: p.projectName || `Project #${getDisplayId(p)}`,
+      status: p.status || 'pending',
+      updatedAt: p.updatedAt || now
+    }));
+    await syncDerivedIndexRecords('orderIndex', mapped, isDelete);
+  } else if (sourceStore === 'assignmentOrders') {
+    const mapped = list.map((a) => ({
+      id: `asg_${String(a.id)}`,
+      orderId: a.id,
+      displayId: getDisplayId(a),
+      kind: 'assignment',
+      title: a.title || `Assignment #${getDisplayId(a)}`,
+      status: a.status || 'pending',
+      updatedAt: a.updatedAt || now
+    }));
+    await syncDerivedIndexRecords('orderIndex', mapped, isDelete);
+  } else if (sourceStore === 'teamMembers') {
+    const mapped = list.map((m) => ({
+      id: String(m.id),
+      authUid: m.authUid || m.uid || null,
+      name: m.name || m.username || 'Staff',
+      role: m.role === 'admin' ? 'admin' : 'worker',
+      specialty: m.specialty || '',
+      avatarColor: m.avatarColor || '#3b82f6',
+      active: m.active !== false,
+      updatedAt: m.updatedAt || now
+    }));
+    await syncDerivedIndexRecords('teamProfiles', mapped, isDelete);
+  }
+}
+
+async function seedDefaultCatalogAndTemplatesIfVerified(targetStores) {
+  if (targetStores.includes('catalog') && cloudVerifiedStores.has('catalog')) {
     const existingCatalog = memoryCache.get('catalog') || [];
     if (existingCatalog.length === 0) {
       const catalogData = await getDefaultCatalogData();
@@ -377,7 +562,7 @@ export async function initDB(storesOverride = null) {
     }
   }
 
-  if (storesToInit.includes('projectTemplates') && cloudVerifiedStores.has('projectTemplates')) {
+  if (targetStores.includes('projectTemplates') && cloudVerifiedStores.has('projectTemplates')) {
     const existingTemplates = memoryCache.get('projectTemplates') || [];
     if (existingTemplates.length === 0) {
       const defaultProjectRecipes = await getDefaultProjectRecipes();
@@ -388,17 +573,217 @@ export async function initDB(storesOverride = null) {
       }
     }
   }
+}
+
+async function persistStoreSnapshot(storeName, items, hasPendingQueue) {
+  if (!hasPendingQueue) {
+    try {
+      const db = await getLocalDB();
+      if (db.objectStoreNames.contains(storeName)) {
+        await db.clear(storeName);
+      }
+    } catch {
+      // ignore local snapshot clear error
+    }
+  }
+  if (items.length > 0) {
+    await bulkSaveToLocalStore(storeName, items).catch(() => {});
+  }
+}
+
+async function syncSingleStoreFromCloud(storeName, preloadedQueue = null) {
+  const startVersion = getStoreVersion(storeName);
+  const cloudItems = await cloudGetAll(storeName);
+  if (!isStoreAllowedForSession(storeName)) return;
+
+  const queueToApply = preloadedQueue || await getPendingSyncQueue();
+  const hasQueuedForStore = queueToApply.some(q => q && q.storeName === storeName);
+  const mergedItems = await overlayPendingSyncQueue(storeName, cloudItems || [], queueToApply);
+
+  cloudVerifiedStores.add(storeName);
+  if (getStoreVersion(storeName) === startVersion) {
+    memoryCache.set(storeName, mergedItems);
+    await persistStoreSnapshot(storeName, mergedItems, hasQueuedForStore);
+  }
+
+  // Attach real-time cloud listener (preserving any un-flushed offline queue entries)
+  subscribeToStore(storeName, async (updatedItems) => {
+    if (!isStoreAllowedForSession(storeName)) return;
+    const latestQueue = await getPendingSyncQueue();
+    const hasPending = latestQueue.some(q => q && q.storeName === storeName);
+    const latestMerged = await overlayPendingSyncQueue(storeName, updatedItems || [], latestQueue);
+    memoryCache.set(storeName, latestMerged);
+    await persistStoreSnapshot(storeName, latestMerged, hasPending);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('cloud-data-changed', {
+          detail: { storeName, count: latestMerged.length }
+        })
+      );
+    }
+  });
+}
+
+export async function syncOnReconnect() {
+  if (reconnectSyncPromise) {
+    pendingReconnectRetry = true;
+    return reconnectSyncPromise;
+  }
+
+  reconnectSyncPromise = (async () => {
+    try {
+      do {
+        pendingReconnectRetry = false;
+        if (getSessionRole()) {
+          await flushOfflineQueue();
+        }
+        const allowed = getAllowedStoresForSession();
+        const unverified = allowed.filter(s => !cloudVerifiedStores.has(s));
+        if (unverified.length === 0) continue;
+
+        const queueSnapshot = await getPendingSyncQueue();
+        const syncedNow = [];
+        await Promise.all(
+          unverified.map(async (storeName) => {
+            try {
+              await syncSingleStoreFromCloud(storeName, queueSnapshot);
+              initializedStores.add(storeName);
+              syncedNow.push(storeName);
+            } catch {
+              // Still unreachable; wait for next online transition
+            }
+          })
+        );
+
+        if (syncedNow.length > 0) {
+          await seedDefaultCatalogAndTemplatesIfVerified(syncedNow);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('pm-badges-dirty'));
+            for (const storeName of syncedNow) {
+              window.dispatchEvent(new CustomEvent('cloud-data-changed', { detail: { storeName } }));
+            }
+          }
+        }
+      } while (pendingReconnectRetry);
+    } finally {
+      reconnectSyncPromise = null;
+    }
+  })();
+
+  return reconnectSyncPromise;
+}
+
+function bindDbReconnectSync() {
+  if (reconnectListenersBound || typeof window === 'undefined') return;
+  reconnectListenersBound = true;
+  window.addEventListener('online', () => {
+    syncOnReconnect().catch(() => {});
+  });
+  window.addEventListener('cloud-sync-status', (e) => {
+    const detail = /** @type {CustomEvent} */ (e)?.detail;
+    if (detail?.connected) {
+      syncOnReconnect().catch(() => {});
+    }
+  });
+}
+
+/**
+ * Initialize Cloud Database and establish real-time listeners scoped by current authenticated role.
+ * Hydrates from local IndexedDB immediately so offline startup never stalls on Firebase timeouts,
+ * flushes pending offline writes prior to cloud sync, and attaches real-time listeners.
+ */
+export async function initDB(storesOverride = null) {
+  // Initialize Firebase listeners BEFORE db reconnect listeners so online transitions
+  // clear stale WebSocket fallback flags and kick goOnline() before flushing _syncQueue.
+  initFirebase();
+  bindDbReconnectSync();
+
+  const defaultTargetStores = getSessionRole() === 'admin'
+    ? ALL_SYNC_STORES
+    : getAllowedStoresForSession();
+  const targetStores = (Array.isArray(storesOverride) && storesOverride.length > 0)
+    ? storesOverride
+    : defaultTargetStores;
+  const storesToHydrate = targetStores.filter(s => ALL_SYNC_STORES.includes(s) && !initializedStores.has(s));
+
+  if (storesToHydrate.length === 0) return true;
+
+  // 1. Instant local IndexedDB hydration + pending _syncQueue overlay (offline-safe & <15ms)
+  const queueSnapshot = await getPendingSyncQueue();
+  let warmLocalRecords = 0;
+
+  await Promise.all(
+    storesToHydrate.map(async (storeName) => {
+      try {
+        const localItems = await loadFromLocalStore(storeName);
+        const mergedLocal = await overlayPendingSyncQueue(storeName, localItems || [], queueSnapshot);
+        memoryCache.set(storeName, mergedLocal);
+        if (mergedLocal.length > 0) warmLocalRecords += mergedLocal.length;
+      } catch (e) {
+        console.warn('Local store prefetch error:', e);
+        if (!memoryCache.has(storeName)) memoryCache.set(storeName, []);
+      }
+      initializedStores.add(storeName);
+    })
+  );
+
+  initFirebase();
+
+  // 2. Push queued offline mutations BEFORE fetching cloud snapshots to avoid stale overwrites,
+  //    bounding total wait time when warm local data is already ready to render.
+  const cloudSyncPromise = (async () => {
+    if (getSessionRole()) {
+      await flushOfflineQueue().catch(() => 0);
+    }
+
+    const postFlushQueue = await getPendingSyncQueue();
+    await Promise.all(
+      storesToHydrate.map(async (storeName) => {
+        try {
+          await syncSingleStoreFromCloud(storeName, postFlushQueue);
+        } catch (err) {
+          console.warn(`Error loading cloud store ${storeName}:`, err);
+          if (!memoryCache.has(storeName)) {
+            memoryCache.set(storeName, []);
+          }
+        }
+      })
+    );
+
+    await seedDefaultCatalogAndTemplatesIfVerified(storesToHydrate);
+  })();
+
+  // Offline fast-path: if browser reports offline or warm local records exist under Lie-Fi,
+  // don't block UI startup beyond a short grace window; cloudSyncPromise continues in background.
+  const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (warmLocalRecords > 0 && !isOfflineNow) {
+    let timerId = null;
+    await Promise.race([
+      cloudSyncPromise,
+      new Promise((resolve) => {
+        timerId = setTimeout(resolve, 900);
+      })
+    ]);
+    if (timerId !== null) clearTimeout(timerId);
+  } else {
+    await cloudSyncPromise;
+  }
 
   return true;
 }
 
 /**
- * Wipe confidential cached data and active Firebase subscriptions when signing out
+ * Wipe confidential cached data and active Firebase subscriptions when signing out or switching accounts
  */
-export async function clearSensitiveSessionData() {
+export async function clearSensitiveSessionData(options = {}) {
+  const { clearSyncQueue = false } = options || {};
   unsubscribeAllStores();
-  const sensitiveStores = CLOUD_STORES.filter(s => s !== 'teamMembers');
-  for (const storeName of sensitiveStores) {
+  flushOfflinePromise = null;
+  pendingReflush = false;
+  reconnectSyncPromise = null;
+  pendingReconnectRetry = false;
+
+  for (const storeName of ALL_SYNC_STORES) {
     memoryCache.delete(storeName);
     initializedStores.delete(storeName);
     cloudVerifiedStores.delete(storeName);
@@ -410,6 +795,21 @@ export async function clearSensitiveSessionData() {
     } catch {
       // ignore IndexedDB clear error
     }
+  }
+
+  try {
+    const db = await getLocalDB();
+    if (db.objectStoreNames.contains('_trash')) {
+      await db.clear('_trash');
+    }
+    if (db.objectStoreNames.contains('_authMeta')) {
+      await db.clear('_authMeta');
+    }
+    if (clearSyncQueue && db.objectStoreNames.contains('_syncQueue')) {
+      await db.clear('_syncQueue');
+    }
+  } catch {
+    // ignore metadata clear error
   }
 }
 
@@ -473,10 +873,24 @@ export async function add(storeName, data) {
     data.displayId = typeof newId === 'number' ? newId : nextDisplay;
   }
   data.uid = data.uid || `${storeName}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  if (storeName === 'staffExpenses') {
+    const activeSession = getSessionSnapshot();
+    const activeUid = getSessionUid();
+    if (getSessionRole() === 'worker') {
+      data.authUid = activeUid || data.authUid || null;
+      data.workerId = activeSession?.teamMemberId ?? activeSession?.id ?? activeUid ?? data.workerId ?? null;
+      data.status = 'pending';
+      delete data.appliedToOrder;
+      delete data.reimbursedAt;
+    } else if (!data.authUid && activeUid && idsEqual(data.workerId, activeSession?.teamMemberId ?? activeSession?.id)) {
+      data.authUid = activeUid;
+    }
+  }
   data.createdAt = data.createdAt || new Date().toISOString();
   data.updatedAt = new Date().toISOString();
 
   // Save to in-memory cache and IndexedDB immediately (instant response)
+  bumpStoreVersion(storeName);
   items.push(data);
   memoryCache.set(storeName, items);
   await saveToLocalStore(storeName, data);
@@ -489,6 +903,8 @@ export async function add(storeName, data) {
     await queueOfflineAction('save', storeName, data);
   }
 
+  await syncDerivedPublicIndexes(storeName, data, false);
+
   return newId;
 }
 
@@ -498,6 +914,7 @@ export async function update(storeName, data) {
   data.updatedAt = new Date().toISOString();
 
   // Update in-memory cache and IndexedDB immediately
+  bumpStoreVersion(storeName);
   const items = memoryCache.get(storeName) || [];
   const idx = items.findIndex(i => idsEqual(i.id, data.id));
   if (idx !== -1) {
@@ -515,6 +932,8 @@ export async function update(storeName, data) {
     console.warn(`Cloud update failed for ${storeName}/${data.id}, queued locally:`, err);
     await queueOfflineAction('save', storeName, data);
   }
+
+  await syncDerivedPublicIndexes(storeName, data, false);
 
   return data.id;
 }
@@ -628,6 +1047,7 @@ async function collectAndUnlinkRelatedRecords(storeName, targetRecord) {
 }
 
 async function deleteDirectWithoutTrash(storeName, id) {
+  bumpStoreVersion(storeName);
   const items = memoryCache.get(storeName) || [];
   memoryCache.set(storeName, items.filter(i => !idsEqual(i.id, id)));
   await deleteFromLocalStore(storeName, id);
@@ -664,6 +1084,7 @@ export async function remove(storeName, id) {
   }
 
   // Refresh items slice after unlinking (in case unlinking touched same store) and remove target
+  bumpStoreVersion(storeName);
   const currentItems = memoryCache.get(storeName) || [];
   const filtered = currentItems.filter(i => !idsEqual(i.id, targetKey));
   memoryCache.set(storeName, filtered);
@@ -681,12 +1102,15 @@ export async function remove(storeName, id) {
     await syncPorterBatchAllocation(found.batchId);
   }
 
+  await syncDerivedPublicIndexes(storeName, { id: targetKey }, true);
+
   return { success: true, trashRecordId };
 }
 
 export async function clearStore(storeName) {
   await ensureStoreReady(storeName, true);
 
+  bumpStoreVersion(storeName);
   await cloudClear(storeName);
   memoryCache.set(storeName, []);
   try {
@@ -750,6 +1174,7 @@ export async function bulkAdd(storeName, items) {
   });
 
   const mergedList = Array.from(mergedMap.values());
+  bumpStoreVersion(storeName);
   memoryCache.set(storeName, mergedList);
   await bulkSaveToLocalStore(storeName, prepared);
 
@@ -761,6 +1186,8 @@ export async function bulkAdd(storeName, items) {
       await queueOfflineAction('save', storeName, entry);
     }
   }
+
+  await syncDerivedPublicIndexes(storeName, prepared, false);
 
   return prepared.length;
 }
@@ -1633,16 +2060,42 @@ export async function getLotPacketData(lotId) {
  * =================================================================
  */
 
+function isOwnedBySessionWorker(record, memberIdField, authUidField) {
+  if (!record) return false;
+  const activeSession = getSessionSnapshot();
+  if (!activeSession || activeSession.role !== 'worker') return false;
+  const activeUid = String(activeSession.uid || activeSession.id || '');
+  const activeMemberId = activeSession.teamMemberId ?? activeSession.id ?? null;
+  if (activeUid && record[authUidField] && String(record[authUidField]) === activeUid) {
+    return true;
+  }
+  if (activeUid && record[memberIdField] !== undefined && record[memberIdField] !== null && String(record[memberIdField]) === activeUid) {
+    return true;
+  }
+  if (activeMemberId !== undefined && activeMemberId !== null && activeMemberId !== '' && idsEqual(record[memberIdField], activeMemberId)) {
+    return true;
+  }
+  return false;
+}
+
 export async function getTeamMembers() {
-  const members = await getAll('teamMembers');
+  const role = getSessionRole();
+  const storeName = role === 'admin' ? 'teamMembers' : 'teamProfiles';
+  const members = await getAll(storeName);
   return members.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
 }
 
 export async function getWorkTasks(filters = {}) {
   let tasks = await getAll('workTasks');
+  const role = getSessionRole();
 
-  if (filters.workerId) {
-    tasks = tasks.filter(t => idsEqual(t.assignedToId, filters.workerId));
+  if (role === 'worker') {
+    tasks = tasks.filter(t => isOwnedBySessionWorker(t, 'assignedToId', 'assignedAuthUid'));
+  } else if (filters.workerId) {
+    tasks = tasks.filter(t =>
+      idsEqual(t.assignedToId, filters.workerId) ||
+      (t.assignedAuthUid && String(t.assignedAuthUid) === String(filters.workerId))
+    );
   }
 
   if (filters.status && filters.status !== 'all') {
@@ -1682,15 +2135,20 @@ export async function syncProjectTask(project) {
   }
 
   const teamMembers = await getAll('teamMembers');
-  const worker = teamMembers.find(m => idsEqual(m.id, project.assignedWorkerId));
+  const worker = teamMembers.find(m =>
+    idsEqual(m.id, project.assignedWorkerId) ||
+    (m.authUid && String(m.authUid) === String(project.assignedWorkerId))
+  );
 
   if (existingTask) {
     if (!project.assignedWorkerId) {
       // Worker unassigned, remove task or mark unassigned
       existingTask.assignedToId = null;
+      existingTask.assignedAuthUid = null;
       existingTask.assignedToName = 'Unassigned';
     } else {
-      existingTask.assignedToId = worker ? worker.id : null;
+      existingTask.assignedToId = worker ? worker.id : project.assignedWorkerId;
+      existingTask.assignedAuthUid = worker?.authUid || project.assignedAuthUid || null;
       existingTask.assignedToName = worker ? worker.name : 'Unknown';
     }
     existingTask.title = project.projectName || `Project #${getDisplayId(project)}`;
@@ -1712,7 +2170,8 @@ export async function syncProjectTask(project) {
       title: project.projectName || `Project #${getDisplayId(project)}`,
       projectName: project.projectName || '',
       projectId: project.id,
-      assignedToId: worker ? worker.id : null,
+      assignedToId: worker ? worker.id : project.assignedWorkerId,
+      assignedAuthUid: worker?.authUid || project.assignedAuthUid || null,
       assignedToName: worker ? worker.name : 'Unknown',
       assignedBy: 'Admin',
       type: project.workType || 'Hardware & IoT',
@@ -1737,8 +2196,15 @@ export async function syncProjectTask(project) {
  * Worker updates task status & deliverable link
  */
 export async function updateTaskStatus(taskId, status, deliverableLink = '', workerNotes = '') {
+  const role = getSessionRole();
+  if (role === 'worker' && status === 'completed') {
+    throw new Error('Unauthorized: Only administrators can mark tasks completed');
+  }
   const task = await getById('workTasks', taskId);
   if (!task) throw new Error('Task not found');
+  if (role === 'worker' && !isOwnedBySessionWorker(task, 'assignedToId', 'assignedAuthUid')) {
+    throw new Error('Unauthorized: Task is not assigned to your account');
+  }
 
   task.status = status;
   if (deliverableLink) task.deliverableLink = deliverableLink;
@@ -1774,6 +2240,9 @@ export async function updateTaskStatus(taskId, status, deliverableLink = '', wor
 export async function addTaskComment(taskId, authorName, text) {
   const task = await getById('workTasks', taskId);
   if (!task) throw new Error('Task not found');
+  if (getSessionRole() === 'worker' && !isOwnedBySessionWorker(task, 'assignedToId', 'assignedAuthUid')) {
+    throw new Error('Unauthorized: Task is not assigned to your account');
+  }
 
   if (!Array.isArray(task.comments)) {
     task.comments = [];
@@ -1875,14 +2344,19 @@ export async function syncAssignmentTask(assignment) {
   }
 
   const teamMembers = await getAll('teamMembers');
-  const worker = teamMembers.find(m => idsEqual(m.id, assignment.assignedWorkerId));
+  const worker = teamMembers.find(m =>
+    idsEqual(m.id, assignment.assignedWorkerId) ||
+    (m.authUid && String(m.authUid) === String(assignment.assignedWorkerId))
+  );
 
   if (existingTask) {
     if (!assignment.assignedWorkerId) {
       existingTask.assignedToId = null;
+      existingTask.assignedAuthUid = null;
       existingTask.assignedToName = 'Unassigned';
     } else {
-      existingTask.assignedToId = worker ? worker.id : null;
+      existingTask.assignedToId = worker ? worker.id : assignment.assignedWorkerId;
+      existingTask.assignedAuthUid = worker?.authUid || assignment.assignedAuthUid || null;
       existingTask.assignedToName = worker ? worker.name : 'Unknown';
     }
     existingTask.title = assignment.title || `Assignment #${getDisplayId(assignment)}`;
@@ -1900,7 +2374,8 @@ export async function syncAssignmentTask(assignment) {
     const newTask = {
       title: assignment.title || `Assignment #${getDisplayId(assignment)}`,
       assignmentId: assignment.id,
-      assignedToId: worker ? worker.id : null,
+      assignedToId: worker ? worker.id : assignment.assignedWorkerId,
+      assignedAuthUid: worker?.authUid || assignment.assignedAuthUid || null,
       assignedToName: worker ? worker.name : 'Unknown',
       assignedBy: 'Admin',
       type: assignment.serviceCategory || 'Assignment / Report Writing',
@@ -1927,9 +2402,15 @@ export async function syncAssignmentTask(assignment) {
 
 export async function getStaffExpenses(filters = {}) {
   let expenses = await getAll('staffExpenses');
+  const role = getSessionRole();
 
-  if (filters.workerId) {
-    expenses = expenses.filter(e => idsEqual(e.workerId, filters.workerId));
+  if (role === 'worker') {
+    expenses = expenses.filter(e => isOwnedBySessionWorker(e, 'workerId', 'authUid'));
+  } else if (filters.workerId) {
+    expenses = expenses.filter(e =>
+      idsEqual(e.workerId, filters.workerId) ||
+      (e.authUid && String(e.authUid) === String(filters.workerId))
+    );
   }
 
   if (filters.status && filters.status !== 'all') {
@@ -1945,8 +2426,13 @@ export async function getStaffExpenses(filters = {}) {
 
 export async function getExpenseStats(workerId = null) {
   let expenses = await getAll('staffExpenses');
-  if (workerId) {
-    expenses = expenses.filter(e => idsEqual(e.workerId, workerId));
+  if (getSessionRole() === 'worker') {
+    expenses = expenses.filter(e => isOwnedBySessionWorker(e, 'workerId', 'authUid'));
+  } else if (workerId) {
+    expenses = expenses.filter(e =>
+      idsEqual(e.workerId, workerId) ||
+      (e.authUid && String(e.authUid) === String(workerId))
+    );
   }
 
   let totalAmount = 0;
@@ -1972,6 +2458,9 @@ export async function getExpenseStats(workerId = null) {
 }
 
 export async function settleStaffExpense(expenseId) {
+  if (getSessionRole() !== 'admin') {
+    throw new Error('Unauthorized: Only administrators can settle staff expenses');
+  }
   const expense = await getById('staffExpenses', expenseId);
   if (!expense) throw new Error('Expense not found');
 
@@ -2016,8 +2505,12 @@ export function resetDbStateForTests() {
   memoryCache.clear();
   initializedStores.clear();
   cloudVerifiedStores.clear();
+  storeMutationVersion.clear();
   localDbPromise = null;
   flushOfflinePromise = null;
+  pendingReflush = false;
+  reconnectSyncPromise = null;
+  pendingReconnectRetry = false;
 }
 
 

@@ -33,7 +33,9 @@ vi.mock('firebase/database', () => ({
     if (!refObj.path.includes('.info')) onValueCallback = cb;
     return () => {};
   }),
-  off: vi.fn()
+  off: vi.fn(),
+  goOffline: vi.fn(),
+  goOnline: vi.fn()
 }));
 
 import { cloudGetAll, cloudGetById, subscribeToStore } from '../src/firebase.js';
