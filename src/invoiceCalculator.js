@@ -15,6 +15,8 @@
  *   9. Grand Total = Subtotal + GST + Delivery + Round Off (clean integer)
  */
 
+import { getLocalDateString } from './utils.js';
+
 export function calculateInvoice(items = [], deliveryParams = {}, metadata = {}) {
   const delivery = {
     deliveryService: deliveryParams.deliveryService || "Direct Handover / Self Pickup",
@@ -139,7 +141,7 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
       delivery_address: metadata.delivery_address || metadata.customerAddress || "N/A",
       order_notes: metadata.order_notes || metadata.notes || "",
       invoice_no: metadata.invoice_no || metadata.invoiceNumber || generateDefaultInvoiceNo(),
-      invoice_date: metadata.invoice_date || metadata.date || new Date().toISOString().split('T')[0],
+      invoice_date: metadata.invoice_date || metadata.date || getLocalDateString(),
       order_type: metadata.order_type || metadata.orderType || "Component Order",
       payment_status: metadata.payment_status || metadata.paymentStatus || "Pending",
       component_order_id: metadata.component_order_id !== undefined ? metadata.component_order_id : null

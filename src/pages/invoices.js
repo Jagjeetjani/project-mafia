@@ -8,7 +8,8 @@ import { calculateInvoice, generateDefaultInvoiceNo, numberToWords } from '../in
 import {
   formatCurrency, formatDate, formatDateForInput,
   showToast, showConfirm, debounce, escapeHtml, sanitizeUrl,
-  normalizeId, idsEqual, getDisplayId
+  normalizeId, idsEqual, getDisplayId, triggerSafePrint,
+  isAlreadyBound, createModalAbortSignal, closeModalOverlay, getLocalDateString, findCatalogMatch, showMultiInputModal
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
 import { PAYMENT_QR_IMAGE } from '../assets/paymentQr.js';
@@ -33,15 +34,12 @@ export function parseComponentsFromText(text, catalog = []) {
     name = name.replace(/^[-*•\s]+/, '').trim();
     if (!name) return;
 
-    const lowerName = name.toLowerCase();
-    const matched = catalog.find(c => {
-      const cLow = (c.name || '').toLowerCase();
-      return cLow === lowerName || lowerName.includes(cLow) || cLow.includes(lowerName);
-    });
+    const matched = findCatalogMatch(name, catalog);
     items.push({
       name: matched ? matched.name : name,
       quantity: qty,
       wholesale_unit_cost: matched ? (matched.wholesale_unit_cost || 0) : 0,
+      gst_rate: matched?.gst_rate ?? 0.18,
       unit_price_excl_tax: 0
     });
   });
@@ -286,6 +284,9 @@ function renderInvoiceTable() {
 }
 
 function bindInvoiceEvents() {
+  const tbody = document.getElementById('invoice-tbody');
+  if (isAlreadyBound(tbody)) return;
+
   // Search
   document.getElementById('invoice-search')?.addEventListener('input', debounce((e) => {
     currentFilter.search = e.target.value;
@@ -387,7 +388,7 @@ function bindInvoiceEvents() {
 
   // Print button in preview
   document.getElementById('btn-print-current-view')?.addEventListener('click', () => {
-    window.print();
+    triggerSafePrint('page');
   });
 
   // Export/Sync preview invoice items list to Component Order
@@ -475,7 +476,7 @@ export async function createComponentOrderFromInvoice(invoice) {
   const newOrder = {
     customerName: invoice.metadata?.customer_name || invoice.customerName || 'Customer',
     orderType: 'Component Order',
-    orderDate: invoice.metadata?.invoice_date || new Date().toISOString().split('T')[0],
+    orderDate: invoice.metadata?.invoice_date || getLocalDateString(),
     materialItem: formattedItems,
     qty: totalQty || 1,
     unitPrice: totalQty > 0 ? parseFloat((custTotal / totalQty).toFixed(2)) : custTotal,
@@ -563,7 +564,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     delivery_address: existingInvoice?.metadata?.delivery_address || existingInvoice?.customerAddress || "",
     order_notes: existingInvoice?.metadata?.order_notes || existingInvoice?.notes || (currentMappedComponentOrderId ? `Component Order #${preOrderObj ? getDisplayId(preOrderObj) : currentMappedComponentOrderId}` : ""),
     invoice_no: existingInvoice?.metadata?.invoice_no || existingInvoice?.invoiceNumber || generateDefaultInvoiceNo(),
-    invoice_date: existingInvoice?.metadata?.invoice_date || existingInvoice?.date || (preOrderObj?.orderDate || new Date().toISOString().split('T')[0]),
+    invoice_date: existingInvoice?.metadata?.invoice_date || existingInvoice?.date || (preOrderObj?.orderDate || getLocalDateString()),
     order_type: existingInvoice?.metadata?.order_type || existingInvoice?.orderType || preOrderObj?.orderType || "Component Order",
     payment_status: existingInvoice?.metadata?.payment_status || existingInvoice?.paymentStatus || "Pending",
     component_order_id: currentMappedComponentOrderId
@@ -1098,7 +1099,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     const netProfit = parseFloat(calculatedData?.internal?.final_net_profit || 0);
     const custName = document.getElementById('inv-customer-name')?.value.trim() || 'Customer';
     const phone = document.getElementById('inv-phone')?.value.trim() || '';
-    const dateVal = document.getElementById('inv-date')?.value || new Date().toISOString().split('T')[0];
+    const dateVal = document.getElementById('inv-date')?.value || getLocalDateString();
     const invNo = document.getElementById('inv-invoice-no')?.value.trim() || 'INV';
     const isPaid = (document.getElementById('inv-payment-status')?.value || '').toLowerCase() === 'paid';
 
@@ -1268,25 +1269,36 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   });
 
   // Add custom item
-  document.getElementById('btn-add-custom-inv-item')?.addEventListener('click', () => {
-    const customName = prompt('Enter item description:');
-    if (!customName) return;
-    const customCost = parseFloat(prompt('Enter wholesale cost (₹):', '0')) || 0;
+  document.getElementById('btn-add-custom-inv-item')?.addEventListener('click', async () => {
+    const result = await showMultiInputModal({
+      title: 'Add Custom Invoice Item',
+      confirmText: 'Add Item',
+      fields: [
+        { name: 'name', label: 'Item Description', placeholder: 'e.g. Custom 3D Enclosure', required: true, fullWidth: true },
+        { name: 'wholesaleCost', label: 'Wholesale Cost (₹)', type: 'number', step: '0.01', defaultValue: '0' },
+        { name: 'gstPct', label: 'GST %', type: 'number', step: '1', defaultValue: '18' }
+      ]
+    });
+    if (!result || !result.name) return;
+    const customCost = parseFloat(result.wholesaleCost) || 0;
+    const customGst = parseFloat(result.gstPct);
     currentItems.push({
-      name: customName,
+      name: result.name,
       quantity: 1,
       wholesale_unit_cost: customCost,
+      gst_rate: Number.isFinite(customGst) ? customGst : 18,
       unit_price_excl_tax: 0
     });
     recalculateAndRender();
   });
 
-  // Click outside search dropdown
+  // Click outside search dropdown (scoped with AbortSignal so repeated opens never leak)
+  const modalSignal = createModalAbortSignal();
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#inv-catalog-search-input') && !e.target.closest('#inv-catalog-search-dropdown')) {
       searchDropdown.classList.add('hidden');
     }
-  });
+  }, { signal: modalSignal });
 
   // Items table delegation (+, -, delete, manual price inputs)
   itemsContainer.addEventListener('click', (e) => {
@@ -1368,9 +1380,9 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   recalculateAndRender();
 
   // Close handlers
-  document.getElementById('modal-close').onclick = () => overlay.classList.add('hidden');
-  document.getElementById('modal-cancel').onclick = () => overlay.classList.add('hidden');
-  overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
+  document.getElementById('modal-close').onclick = () => closeModalOverlay();
+  document.getElementById('modal-cancel').onclick = () => closeModalOverlay();
+  overlay.onclick = (e) => { if (e.target === overlay) closeModalOverlay(); };
 
   // Copy WhatsApp from modal
   document.getElementById('btn-inv-copy-whatsapp')?.addEventListener('click', async () => {
@@ -1473,7 +1485,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         const newMaterial = {
           customerName: invoiceRecord.metadata?.customer_name || 'Customer',
           orderType: 'Component Order',
-          orderDate: invoiceRecord.metadata?.invoice_date || new Date().toISOString().split('T')[0],
+          orderDate: invoiceRecord.metadata?.invoice_date || getLocalDateString(),
           materialItem: formattedItems,
           qty: totalQty || 1,
           unitPrice: totalQty > 0 ? parseFloat((custTotal / totalQty).toFixed(2)) : custTotal,
@@ -1497,7 +1509,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         await update('invoices', invoiceRecord);
       }
 
-      overlay.classList.add('hidden');
+      closeModalOverlay();
       await loadInvoices();
     } catch (err) {
       showToast('Error saving invoice: ' + err.message, 'error');
@@ -1616,17 +1628,25 @@ function renderCustomerTaxInvoice(container, invoice) {
           </tr>
         </thead>
         <tbody>
-          ${items.map((item, idx) => `
+          ${items.map((item, idx) => {
+            const excl = parseFloat(item.unit_price_excl_tax) || 0;
+            const gstRate = item.gst_rate !== undefined && item.gst_rate !== null ? (parseFloat(item.gst_rate) || 0) : 0.18;
+            const normRate = gstRate > 1 ? gstRate / 100 : gstRate;
+            const qty = parseFloat(item.quantity) || 1;
+            const incl = item.unit_price_incl_gst !== undefined ? (parseFloat(item.unit_price_incl_gst) || 0) : excl * (1 + normRate);
+            const lineTotal = item.line_total !== undefined ? (parseFloat(item.line_total) || 0) : incl * qty;
+            return `
             <tr style="border-bottom:1px solid #e2e8f0; background:${idx % 2 === 0 ? '#fff' : '#f8fafc'};">
               <td style="padding:8px 6px; text-align:center; color:#64748b;">${idx + 1}</td>
               <td style="padding:8px 10px; font-weight:600; color:#0f172a;">${escapeHtml(item.name)}</td>
-              <td style="padding:8px 6px; text-align:center; font-weight:700;">${escapeHtml(item.quantity)}</td>
-              <td style="padding:8px 8px; text-align:right; font-family:monospace;">₹${escapeHtml(item.unit_price_excl_tax)}</td>
-              <td style="padding:8px 6px; text-align:center; color:#64748b;">${parseFloat(((item.gst_rate ?? 0.18) * 100).toFixed(2))}%</td>
-              <td style="padding:8px 8px; text-align:right; font-family:monospace; color:#334155;">₹${item.unit_price_incl_gst.toFixed(2)}</td>
-              <td style="padding:8px 10px; text-align:right; font-family:monospace; font-weight:700; color:#0f172a;">₹${item.line_total.toFixed(2)}</td>
+              <td style="padding:8px 6px; text-align:center; font-weight:700;">${escapeHtml(qty)}</td>
+              <td style="padding:8px 8px; text-align:right; font-family:monospace;">₹${escapeHtml(excl)}</td>
+              <td style="padding:8px 6px; text-align:center; color:#64748b;">${parseFloat((normRate * 100).toFixed(2))}%</td>
+              <td style="padding:8px 8px; text-align:right; font-family:monospace; color:#334155;">₹${incl.toFixed(2)}</td>
+              <td style="padding:8px 10px; text-align:right; font-family:monospace; font-weight:700; color:#0f172a;">₹${lineTotal.toFixed(2)}</td>
             </tr>
-          `).join('')}
+          `;
+          }).join('')}
         </tbody>
       </table>
 
@@ -1761,22 +1781,30 @@ function renderInternalProfitReport(container, invoice) {
           </tr>
         </thead>
         <tbody>
-          ${items.map((item, idx) => `
+          ${items.map((item, idx) => {
+            const qty = parseFloat(item.quantity) || 1;
+            const wUnit = parseFloat(item.wholesale_unit_cost) || 0;
+            const wTotal = item.wholesale_total !== undefined ? (parseFloat(item.wholesale_total) || 0) : wUnit * qty;
+            const lineTotal = item.line_total !== undefined ? (parseFloat(item.line_total) || 0) : ((parseFloat(item.unit_price_excl_tax) || 0) * qty);
+            const grossProfit = item.gross_profit !== undefined ? (parseFloat(item.gross_profit) || 0) : (lineTotal - wTotal);
+            const netMarginPct = item.net_margin_pct !== undefined ? (parseFloat(item.net_margin_pct) || 0) : (wTotal > 0 ? (grossProfit / wTotal) * 100 : 0);
+            return `
             <tr style="border-bottom:1px solid #fef3c7; background:${idx % 2 === 0 ? '#fff' : '#fffdf5'};">
               <td style="padding:6px; text-align:center; color:#92400e;">${idx + 1}</td>
               <td style="padding:6px; font-weight:600;">${escapeHtml(item.name)}</td>
-              <td style="padding:6px; text-align:center; font-weight:bold;">${escapeHtml(item.quantity)}</td>
-              <td style="padding:6px; text-align:right; font-family:monospace;">₹${item.wholesale_unit_cost.toFixed(2)}</td>
-              <td style="padding:6px; text-align:right; font-family:monospace; color:#b45309;">₹${item.wholesale_total.toFixed(2)}</td>
-              <td style="padding:6px; text-align:right; font-family:monospace;">₹${item.line_total.toFixed(2)}</td>
-              <td style="padding:6px; text-align:right; font-family:monospace; font-weight:bold; color:#059669;">₹${item.gross_profit.toFixed(2)}</td>
+              <td style="padding:6px; text-align:center; font-weight:bold;">${escapeHtml(qty)}</td>
+              <td style="padding:6px; text-align:right; font-family:monospace;">₹${wUnit.toFixed(2)}</td>
+              <td style="padding:6px; text-align:right; font-family:monospace; color:#b45309;">₹${wTotal.toFixed(2)}</td>
+              <td style="padding:6px; text-align:right; font-family:monospace;">₹${lineTotal.toFixed(2)}</td>
+              <td style="padding:6px; text-align:right; font-family:monospace; font-weight:bold; color:#059669;">₹${grossProfit.toFixed(2)}</td>
               <td style="padding:6px; text-align:center;">
-                <span class="margin-pill ${item.net_margin_pct >= 24 ? 'high' : 'mid'}">
-                  +${item.net_margin_pct.toFixed(1)}%
+                <span class="margin-pill ${netMarginPct >= 24 ? 'high' : 'mid'}">
+                  +${netMarginPct.toFixed(1)}%
                 </span>
               </td>
             </tr>
-          `).join('')}
+          `;
+          }).join('')}
         </tbody>
       </table>
 
@@ -1836,8 +1864,8 @@ function renderWholesalerDispatchSheet(container, invoice) {
             <tr style="border-bottom:1px solid #ddd;">
               <td style="padding:6px; color:#666;">${idx + 1}</td>
               <td style="padding:6px; font-weight:bold; color:#000;">${escapeHtml(item.name)}</td>
-              <td style="padding:6px; text-align:center; font-weight:bold; font-size:14px;">${escapeHtml(item.quantity)}</td>
-              <td style="padding:6px; text-align:right; font-family:monospace;">₹${item.wholesale_unit_cost.toFixed(2)}</td>
+              <td style="padding:6px; text-align:center; font-weight:bold; font-size:14px;">${escapeHtml(item.quantity || 1)}</td>
+              <td style="padding:6px; text-align:right; font-family:monospace;">₹${(parseFloat(item.wholesale_unit_cost) || 0).toFixed(2)}</td>
               <td style="padding:6px; text-align:center; color:#ccc;">[ &nbsp;&nbsp;&nbsp;&nbsp; ]</td>
             </tr>
           `).join('')}

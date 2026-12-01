@@ -1,6 +1,6 @@
 # Remaining Risks & Open Items Register
 
-Updated after **Phase 2 Data Integrity & Business Logic Fixes** (2026-12-01).
+Updated after **Phase 3 Frontend Stability, Print CSS, Listeners & Parsing Fixes** (2026-12-01).
 
 ---
 
@@ -26,14 +26,18 @@ Updated after **Phase 2 Data Integrity & Business Logic Fixes** (2026-12-01).
 
 ---
 
-## 3. Remaining Scheduled Work (Phases 3–4 Not Started Yet)
+## 3. Resolved in Phase 3 (`HIGH-04`, `HIGH-07`, `MED-02`, `MED-03`, `LOW-01`)
+- **`HIGH-04`:** Removed `body * { visibility: hidden; }` from `@media print`, fixed multi-page LOT packet overflow & page breaks, added popup-blocker fallback (`triggerSafePrint('modal')`), and hardened all 3 invoice preview templates against undefined numeric fields (`PASS`).
+- **`HIGH-07`:** Guarded all 10 page event binders, notifications, keyboard shortcuts, and badge listeners against duplicate registration on `cloud-data-changed`, and scoped modal `document` listeners to `AbortController` cleanup (`PASS`).
+- **`MED-02`:** Replaced CSV parser with full RFC-4180 parser, fixed `sanitizePhoneForWhatsApp` leading-zero/IDD/international rules and WhatsApp dialog guards, switched all dates to local calendar helpers (`getLocalDateString`, `parseDateValueLocal`), and aligned `defaultProjectRecipes` with real `catalog.json` via safe `findCatalogMatch` (`PASS`).
+- **`MED-03`:** Added `in_progress`/`printing`/`review` status badges and labels, Customer 360 3-stream order & phone aggregation, and live desktop sidebar + mobile bottom navigation badge sync (`PASS`).
+- **`LOW-01`:** Replaced all blocking `window.prompt()` dialogs with non-blocking stacked `#submodal-overlay` modals (`showPrompt`, `showMultiInputModal`) and restored pinch-to-zoom viewport accessibility (`PASS`).
+
+---
+
+## 4. Remaining Scheduled Work (Phase 4 Not Started Yet)
 
 | Tracking ID | Phase | Summary of Unresolved Bug / Issue |
 | :--- | :---: | :--- |
-| **`HIGH-04`** | Phase 3 | `@media print` sets `body * { visibility: hidden; }` blocking LOT packet multi-page printing; print popup `window.open` null handling. |
-| **`HIGH-07`** | Phase 3 | `cloud-data-changed` re-calls `init*()`, stacking duplicate event listeners; modal openers leak global `document` click handlers. |
-| **`MED-02`** | Phase 3 | Multiline `parseCSV` splits quoted lines; `sanitizePhoneForWhatsApp` preserves leading `0`; UTC date drift; `50 / 140` recipe misses. |
-| **`MED-03`** | Phase 3 | Missing `in_progress`/`printing` status labels/CSS; Customer 360 omits Assignments & phone lookup; stale sidebar/bottom badges. |
-| **`LOW-01`** | Phase 3 | Remaining blocking `prompt()` dialogs in iOS standalone PWA (`projects.js`, `materials.js`, `invoices.js`, `workPortal.js`) and `user-scalable=no` viewport restriction. |
-| **`MED-01`** | Phase 4 | `sw.js` `Promise` offline fallback bug, precaches missing SVGs, `1.62 MB` JPEG-as-PNG icons, `592 kB` main bundle (`catalog.json` / route code-splitting), unused assets & inline base64 QR duplication. |
+| **`MED-01`** | Phase 4 | `sw.js` `Promise` offline fallback bug, precaches missing SVGs, `1.62 MB` JPEG-as-PNG icons, `606.16 kB` main bundle (`catalog.json` / route code-splitting), unused assets & inline base64 QR duplication. |
 | **`LOW-02`** | Phase 4 | `1,572` `checkJs` diagnostics (`23` unused `TS6133` imports); no automated test/build gates in `.github/workflows/deploy.yml`. |

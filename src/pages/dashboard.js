@@ -2,7 +2,7 @@
  * Dashboard Page — Overview with charts and key metrics
  */
 import { getDashboardStats, getAll } from '../db.js';
-import { formatCurrency, formatCurrencyCompact, timeAgo, normalizeStatus, getStatusLabel, escapeHtml } from '../utils.js';
+import { formatCurrency, formatCurrencyCompact, timeAgo, normalizeStatus, getStatusLabel, escapeHtml, isAlreadyBound } from '../utils.js';
 import { isAdmin } from '../auth.js';
 import Chart from 'chart.js/auto';
 
@@ -141,8 +141,11 @@ export async function initDashboard() {
   renderCharts(stats);
   renderRecentActivity(stats);
 
-  // Refresh button
-  document.getElementById('btn-refresh-dashboard')?.addEventListener('click', initDashboard);
+  // Refresh button (bind once on static button across sync updates)
+  const refreshBtn = document.getElementById('btn-refresh-dashboard');
+  if (!isAlreadyBound(refreshBtn)) {
+    refreshBtn?.addEventListener('click', initDashboard);
+  }
 }
 
 function renderCharts(stats) {

@@ -22,7 +22,7 @@ import { renderCustomers, initCustomers, openCustomerModal } from './pages/custo
 import { renderInvoices, initInvoices, openCreateInvoiceModal } from './pages/invoices.js';
 import { renderImportExport, initImportExport } from './pages/importExport.js';
 import { seedProjectOrders, seedMaterialOrders, seedPorterBatches } from './seedData.js';
-import { showToast, formatCurrency, formatDate, cleanCustomerName, escapeHtml, sanitizeCssColor, idsEqual } from './utils.js';
+import { showToast, formatCurrency, formatDate, cleanCustomerName, escapeHtml, sanitizeCssColor, idsEqual, isAlreadyBound, closeModalOverlay } from './utils.js';
 
 // Register PWA Service Worker externally (CSP script-src 'self' compliant)
 if (
@@ -76,6 +76,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     setupKeyboardShortcuts();
     setupCloudSyncPill();
     setupAuthListeners();
+
+    if (typeof window !== 'undefined' && !isAlreadyBound(document.body, 'badgesListenerBound')) {
+      window.addEventListener('pm-badges-dirty', () => {
+        updateSidebarBadges();
+      });
+    }
 
     // Cross-device real-time sync listener:
     // When any device modifies data, instantly refresh badges and active view without scroll jumping or wiping inputs!
@@ -854,6 +860,8 @@ function setupNotifications() {
 
   refreshNotifications(notifDot, notifDropdown);
 
+  if (isAlreadyBound(notifBtn, 'notifBound')) return;
+
   notifBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     if (!isAdmin()) return;
@@ -1036,6 +1044,7 @@ function setupSidebarToggle() {
  * Setup Global Keyboard Shortcuts
  */
 function setupKeyboardShortcuts() {
+  if (isAlreadyBound(document.body, 'kbdBound')) return;
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
       e.preventDefault();
@@ -1053,7 +1062,7 @@ function setupKeyboardShortcuts() {
 
       const overlay = document.getElementById('modal-overlay');
       if (overlay && !overlay.classList.contains('hidden')) {
-        overlay.classList.add('hidden');
+        closeModalOverlay();
       }
 
       const searchDropdown = document.getElementById('global-search-results');

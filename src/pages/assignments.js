@@ -3,14 +3,15 @@
  * Includes worker delegation, out-of-pocket printing costs, WhatsApp updates & aging alerts
  */
 import {
-  getAssignmentOrders, getAssignmentStats, add, update, remove, getAll,
+  getAssignmentOrders, getAssignmentStats, add, update, remove, getAll, count,
   syncAssignmentTask, restoreFromTrash
 } from '../db.js';
 import {
   formatCurrency, formatDate, normalizeStatus, getStatusLabel,
   showToast, showConfirm, debounce, formatDateForInput,
   sanitizePhoneForWhatsApp, getPaymentAging, showUndoToast,
-  escapeHtml, sanitizeUrl, normalizeId, idsEqual, getDisplayId
+  escapeHtml, sanitizeUrl, normalizeId, idsEqual, getDisplayId,
+  isAlreadyBound, getLocalDateString
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
 
@@ -122,6 +123,14 @@ async function loadAssignmentOrders() {
 
   currentOrders = orders;
   renderAssignmentTable();
+  await updateAssignmentBadges();
+}
+
+async function updateAssignmentBadges() {
+  const totalCount = await count('assignmentOrders');
+  const badge = document.getElementById('badge-assignments');
+  if (badge) badge.textContent = totalCount;
+  window.dispatchEvent(new CustomEvent('pm-badges-dirty'));
 }
 
 function renderAssignmentStats() {
@@ -323,6 +332,9 @@ function renderPagination() {
 }
 
 function bindAssignmentEvents() {
+  const tbody = document.getElementById('assignment-tbody');
+  if (isAlreadyBound(tbody)) return;
+
   document.getElementById('assignment-search')?.addEventListener('input', debounce((e) => {
     searchQuery = e.target.value;
     currentPage = 1;
@@ -408,34 +420,38 @@ function openAssignmentWhatsAppDialog(order) {
       <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
     </div>
     <div class="modal-body">
-      <p style="color:var(--text-secondary); margin-bottom:16px;">Send WhatsApp message to <strong>+${escapeHtml(cleanPhone)}</strong>:</p>
+      <p style="color:var(--text-secondary); margin-bottom:16px;">${cleanPhone ? `Send WhatsApp message to <strong>+${escapeHtml(cleanPhone)}</strong>:` : '<span style="color:var(--text-warning); font-weight:600;">No valid phone number on file — please add a contact number first.</span>'}</p>
       
       <div style="display:flex; flex-direction:column; gap:12px;">
         <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
-          <strong style="color:var(--accent-green); display:block; margin-bottom:6px;">Option 1: Order Ready & Bound</strong>
+          <strong style="color:var(--accent-green); display:block; margin-bottom:6px;">Option 1: Order Ready &amp; Bound</strong>
           <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReady)}"</p>
-          <a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReady)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
+          ${cleanPhone ? `<a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReady)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
             <span class="material-icons-round">send</span>
             <span>Send Order Ready</span>
-          </a>
+          </a>` : '<button type="button" class="btn-secondary" disabled style="opacity:0.5; cursor:not-allowed;">Phone Number Missing</button>'}
         </div>
 
         ${balance > 0 ? `
           <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
             <strong style="color:var(--text-warning); display:block; margin-bottom:6px;">Option 2: Payment Reminder (${escapeHtml(formatCurrency(balance))})</strong>
             <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReminder)}"</p>
-            <a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReminder)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
+            ${cleanPhone ? `<a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReminder)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
               <span class="material-icons-round">send</span>
               <span>Send Payment Reminder</span>
-            </a>
+            </a>` : '<button type="button" class="btn-secondary" disabled style="opacity:0.5; cursor:not-allowed;">Phone Number Missing</button>'}
           </div>
         ` : ''}
       </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-secondary" id="modal-cancel">Close</button>
     </div>
   `;
 
   overlay.classList.remove('hidden');
   document.getElementById('modal-close')?.addEventListener('click', () => overlay.classList.add('hidden'));
+  document.getElementById('modal-cancel')?.addEventListener('click', () => overlay.classList.add('hidden'));
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 }
 
@@ -533,7 +549,7 @@ export async function openAssignmentModal(order = null) {
 
           <div class="form-group">
             <label class="form-label">Order Due Date *</label>
-            <input class="form-input" type="date" name="dueDate" value="${formatDateForInput(order?.dueDate) || new Date().toISOString().split('T')[0]}" required />
+            <input class="form-input" type="date" name="dueDate" value="${formatDateForInput(order?.dueDate) || getLocalDateString()}" required />
           </div>
 
           <div class="form-group">
@@ -645,12 +661,12 @@ export async function openAssignmentModal(order = null) {
         data.id = order.id;
         if (order.displayId !== undefined) data.displayId = order.displayId;
         data.createdAt = order.createdAt;
-        data.orderDate = order.orderDate || new Date().toISOString().split('T')[0];
+        data.orderDate = order.orderDate || getLocalDateString();
         await update('assignmentOrders', data);
         savedId = order.id;
         showToast('Creative Order updated!', 'success');
       } else {
-        data.orderDate = new Date().toISOString().split('T')[0];
+        data.orderDate = getLocalDateString();
         data.createdAt = new Date().toISOString();
         savedId = await add('assignmentOrders', data);
         data.id = savedId;

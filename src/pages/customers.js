@@ -3,7 +3,7 @@
  */
 import { getAll, add, update, remove } from '../db.js';
 import {
-  formatCurrency, formatDate, normalizeStatus, getStatusLabel, getInitials, showToast, showConfirm, debounce, cleanCustomerName, escapeHtml, normalizeId, idsEqual
+  formatCurrency, formatDate, normalizeStatus, getStatusLabel, getInitials, showToast, showConfirm, debounce, cleanCustomerName, escapeHtml, normalizeId, idsEqual, isAlreadyBound, sanitizePhoneForWhatsApp, getDisplayId
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
 
@@ -51,6 +51,22 @@ export async function initCustomers() {
   bindCustomerEvents();
 }
 
+function customerMatchesOrder(customer, orderName, orderPhone) {
+  const custPhone = sanitizePhoneForWhatsApp(customer?.phone);
+  const ordPhone = sanitizePhoneForWhatsApp(orderPhone);
+  if (custPhone && ordPhone && custPhone === ordPhone) {
+    return true;
+  }
+  const cNameRaw = (customer?.name || '').trim().toLowerCase();
+  const oNameRaw = (orderName || '').trim().toLowerCase();
+  if (cNameRaw && oNameRaw && cNameRaw === oNameRaw) {
+    return true;
+  }
+  const cClean = cleanCustomerName(customer?.name).toLowerCase();
+  const oClean = cleanCustomerName(orderName).toLowerCase();
+  return Boolean(cClean && oClean && cClean === oClean);
+}
+
 async function loadCustomers() {
   customers = await getAll('customers');
 
@@ -63,26 +79,28 @@ async function loadCustomers() {
     );
   }
 
-  // Get order counts for each customer
-  const projectOrders = await getAll('projectOrders');
-  const materialOrders = await getAll('materialOrders');
+  // Get order counts across all 3 business streams (Projects, Direct Materials, Creative Assignments)
+  const [projectOrders, materialOrders, assignmentOrders] = await Promise.all([
+    getAll('projectOrders'),
+    getAll('materialOrders'),
+    getAll('assignmentOrders')
+  ]);
 
   const customerData = customers.map(c => {
-    const projOrders = projectOrders.filter(o =>
-      o.name?.toLowerCase() === c.name?.toLowerCase()
-    );
-    const matOrders = materialOrders.filter(o =>
-      o.customerName?.toLowerCase() === c.name?.toLowerCase()
-    );
+    const projOrders = projectOrders.filter(o => customerMatchesOrder(c, o.name, o.phone));
+    const matOrders = materialOrders.filter(o => customerMatchesOrder(c, o.customerName, o.contactNo));
+    const assignOrders = assignmentOrders.filter(o => customerMatchesOrder(c, o.customerName, o.contactNo));
 
     const totalSpent = projOrders.reduce((s, o) => s + (parseFloat(o.payment) || 0), 0)
-      + matOrders.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0);
+      + matOrders.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0)
+      + assignOrders.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0);
 
     return {
       ...c,
-      projectCount: projOrders.length,
+      projectCount: projOrders.length + assignOrders.length,
       materialCount: matOrders.length,
-      totalOrders: projOrders.length + matOrders.length,
+      assignmentCount: assignOrders.length,
+      totalOrders: projOrders.length + matOrders.length + assignOrders.length,
       totalSpent,
     };
   });
@@ -147,6 +165,9 @@ function renderCustomerCards(data) {
 }
 
 function bindCustomerEvents() {
+  const grid = document.getElementById('customer-grid');
+  if (isAlreadyBound(grid)) return;
+
   // Search
   document.getElementById('customer-search')?.addEventListener('input', debounce((e) => {
     searchQuery = e.target.value;
@@ -283,46 +304,39 @@ export function openCustomerModal(customer = null) {
 }
 
 async function autoSyncCustomers() {
-  const [projectOrders, materialOrders, existingCustomers] = await Promise.all([
+  const [projectOrders, materialOrders, assignmentOrders, existingCustomers] = await Promise.all([
     getAll('projectOrders'),
     getAll('materialOrders'),
+    getAll('assignmentOrders'),
     getAll('customers'),
   ]);
 
-  const existingNames = new Set(existingCustomers.map(c => c.name?.toLowerCase()));
+  const existingNames = new Set(existingCustomers.map(c => cleanCustomerName(c.name)?.toLowerCase()).filter(Boolean));
+  const existingPhones = new Set(existingCustomers.map(c => sanitizePhoneForWhatsApp(c.phone)).filter(Boolean));
 
-  // Collect unique customer names from orders with clean names
   const customerMap = new Map();
 
-  projectOrders.forEach(o => {
-    const cleanName = cleanCustomerName(o.name);
-    if (cleanName && !existingNames.has(cleanName.toLowerCase())) {
-      const key = cleanName.toLowerCase();
-      if (!customerMap.has(key)) {
-        customerMap.set(key, {
-          name: cleanName,
-          phone: o.phone || '',
-        });
-      } else if (o.phone && !customerMap.get(key).phone) {
-        customerMap.get(key).phone = o.phone;
-      }
-    }
-  });
+  const considerRecord = (rawName, rawPhone) => {
+    const cleanName = cleanCustomerName(rawName);
+    const normPhone = sanitizePhoneForWhatsApp(rawPhone);
+    if (!cleanName) return;
+    if (existingNames.has(cleanName.toLowerCase())) return;
+    if (normPhone && existingPhones.has(normPhone)) return;
 
-  materialOrders.forEach(o => {
-    const cleanName = cleanCustomerName(o.customerName);
-    if (cleanName && !existingNames.has(cleanName.toLowerCase())) {
-      const key = cleanName.toLowerCase();
-      if (!customerMap.has(key)) {
-        customerMap.set(key, {
-          name: cleanName,
-          phone: o.contactNo || '',
-        });
-      } else if (o.contactNo && !customerMap.get(key).phone) {
-        customerMap.get(key).phone = o.contactNo;
-      }
+    const key = normPhone || cleanName.toLowerCase();
+    if (!customerMap.has(key)) {
+      customerMap.set(key, {
+        name: cleanName,
+        phone: rawPhone || '',
+      });
+    } else if (rawPhone && !customerMap.get(key).phone) {
+      customerMap.get(key).phone = rawPhone;
     }
-  });
+  };
+
+  projectOrders.forEach(o => considerRecord(o.name, o.phone));
+  materialOrders.forEach(o => considerRecord(o.customerName, o.contactNo));
+  assignmentOrders.forEach(o => considerRecord(o.customerName, o.contactNo));
 
   let addedCount = 0;
   for (const customer of customerMap.values()) {
@@ -348,20 +362,25 @@ export async function openCustomerHistoryModal(customer) {
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
 
-  const [projectOrders, materialOrders] = await Promise.all([
+  const [projectOrders, materialOrders, assignmentOrders] = await Promise.all([
     getAll('projectOrders'),
-    getAll('materialOrders')
+    getAll('materialOrders'),
+    getAll('assignmentOrders')
   ]);
 
-  const custProjects = projectOrders.filter(p => p.name?.toLowerCase() === customer.name?.toLowerCase());
-  const custMaterials = materialOrders.filter(m => m.customerName?.toLowerCase() === customer.name?.toLowerCase());
+  const custProjects = projectOrders.filter(p => customerMatchesOrder(customer, p.name, p.phone));
+  const custMaterials = materialOrders.filter(m => customerMatchesOrder(customer, m.customerName, m.contactNo));
+  const custAssignments = assignmentOrders.filter(a => customerMatchesOrder(customer, a.customerName, a.contactNo));
 
   const totalSpent = custProjects.reduce((s, o) => s + (parseFloat(o.payment) || 0), 0) +
-                     custMaterials.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0);
+                     custMaterials.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0) +
+                     custAssignments.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0);
   const totalReceived = custProjects.reduce((s, o) => s + (parseFloat(o.received) || 0), 0) +
-                        custMaterials.reduce((s, o) => s + (parseFloat(o.received) || 0), 0);
+                        custMaterials.reduce((s, o) => s + (parseFloat(o.received) || 0), 0) +
+                        custAssignments.reduce((s, o) => s + (parseFloat(o.received) || 0), 0);
   const totalPending = custProjects.reduce((s, o) => s + (parseFloat(o.pending) || 0), 0) +
-                       custMaterials.reduce((s, o) => s + (parseFloat(o.balance) || 0), 0);
+                       custMaterials.reduce((s, o) => s + (parseFloat(o.balance) || 0), 0) +
+                       custAssignments.reduce((s, o) => s + (parseFloat(o.balance !== undefined ? o.balance : ((parseFloat(o.totalPrice) || 0) - (parseFloat(o.received) || 0))) || 0), 0);
 
   container.innerHTML = `
     <div class="modal-header">
@@ -380,7 +399,7 @@ export async function openCustomerHistoryModal(customer) {
       <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(110px, 1fr)); gap:12px; background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
         <div>
           <div style="font-size:0.75rem; color:var(--text-tertiary);">Total Orders</div>
-          <div style="font-size:1.2rem; font-weight:700;">${custProjects.length + custMaterials.length}</div>
+          <div style="font-size:1.2rem; font-weight:700;">${custProjects.length + custMaterials.length + custAssignments.length}</div>
         </div>
         <div>
           <div style="font-size:0.75rem; color:var(--text-tertiary);">Total Value</div>
@@ -421,13 +440,54 @@ export async function openCustomerHistoryModal(customer) {
               <tbody>
                 ${custProjects.map(p => `
                   <tr>
-                    <td><strong>#${escapeHtml(p.id)}</strong></td>
+                    <td><strong>#${escapeHtml(getDisplayId(p))}</strong></td>
                     <td style="font-weight:600;">${escapeHtml(p.projectName)}</td>
                     <td class="cell-secondary">${escapeHtml(formatDate(p.orderDate))}</td>
                     <td class="cell-money">${escapeHtml(formatCurrency(p.payment))}</td>
                     <td class="cell-money positive">${escapeHtml(formatCurrency(p.received))}</td>
                     <td class="cell-money ${parseFloat(p.pending) > 0 ? 'negative' : ''}">${escapeHtml(formatCurrency(p.pending))}</td>
                     <td><span class="status-badge ${escapeHtml(normalizeStatus(p.status))}">${escapeHtml(getStatusLabel(normalizeStatus(p.status)))}</span></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        `}
+      </div>
+
+      <!-- Creative & Assignment Orders Section -->
+      <div>
+        <h3 style="font-size:0.95rem; margin-bottom:10px; display:flex; align-items:center; gap:6px;">
+          <span class="material-icons-round" style="color:var(--accent-blue); font-size:18px;">draw</span>
+          Creative & Assignment Orders (${custAssignments.length})
+        </h3>
+        ${custAssignments.length === 0 ? `
+          <div style="font-size:0.85rem; color:var(--text-tertiary); padding:12px; background:var(--bg-card); border-radius:var(--radius-sm); border:1px solid var(--border-secondary);">No assignment or creative orders for this client.</div>
+        ` : `
+          <div class="table-scroll">
+            <table class="data-table" style="font-size:0.8rem;">
+              <thead>
+                <tr>
+                  <th>Order #</th>
+                  <th>Title / Category</th>
+                  <th>Due Date</th>
+                  <th>Total</th>
+                  <th>Received</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${custAssignments.map(a => `
+                  <tr>
+                    <td><strong>#${escapeHtml(getDisplayId(a))}</strong></td>
+                    <td>
+                      <div style="font-weight:600;">${escapeHtml(a.title)}</div>
+                      <div style="font-size:0.7rem; color:var(--text-tertiary);">${escapeHtml(a.serviceCategory || 'Report')}</div>
+                    </td>
+                    <td class="cell-secondary">${escapeHtml(formatDate(a.dueDate))}</td>
+                    <td class="cell-money">${escapeHtml(formatCurrency(a.totalPrice))}</td>
+                    <td class="cell-money positive">${escapeHtml(formatCurrency(a.received))}</td>
+                    <td><span class="status-badge ${escapeHtml(normalizeStatus(a.status))}">${escapeHtml(getStatusLabel(normalizeStatus(a.status)))}</span></td>
                   </tr>
                 `).join('')}
               </tbody>

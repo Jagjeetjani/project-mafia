@@ -5,7 +5,7 @@
 import { bulkAdd, exportAllData, importData, clearStore, getAll } from '../db.js';
 import {
   parseCSV, toCSV, downloadFile, showToast, showConfirm,
-  parseCurrency, normalizeStatus, escapeHtml
+  parseCurrency, normalizeStatus, escapeHtml, isAlreadyBound, getLocalDateString
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
 
@@ -135,6 +135,9 @@ export function initImportExport() {
 }
 
 function bindImportExportEvents() {
+  const clearBtn = document.getElementById('btn-clear-all');
+  if (isAlreadyBound(clearBtn)) return;
+
   // Tab switching
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -277,7 +280,7 @@ function mapProjectCSVData(rows) {
       payment,
       received,
       pending: pending || (payment - received),
-      orderDate: row['ORDER DATE'] || row['orderDate'] || new Date().toISOString().split('T')[0],
+      orderDate: row['ORDER DATE'] || row['orderDate'] || getLocalDateString(),
       dueDate: row['DUE DATE'] || row['dueDate'] || '',
       materialCost,
       miscExpenses,
@@ -302,7 +305,7 @@ function mapMaterialCSVData(rows) {
     return {
       customerName: (row['CUSTOMER NAME'] || row['customerName'] || '').trim(),
       orderType: (row['ORDER TYPE'] || row['orderType'] || 'Material Order').trim(),
-      orderDate: row['ORDER DATE'] || row['orderDate'] || new Date().toISOString().split('T')[0],
+      orderDate: row['ORDER DATE'] || row['orderDate'] || getLocalDateString(),
       materialItem: (row['MATERIAL / ITEM'] || row['materialItem'] || '').trim(),
       qty,
       unitPrice,
@@ -419,7 +422,7 @@ async function exportProjectCSV() {
   }));
 
   const csv = toCSV(exportData);
-  downloadFile(csv, `project-orders-${new Date().toISOString().split('T')[0]}.csv`);
+  downloadFile(csv, `project-orders-${getLocalDateString()}.csv`);
   showToast('Project orders exported as CSV');
 }
 
@@ -450,13 +453,13 @@ async function exportMaterialCSV() {
   }));
 
   const csv = toCSV(exportData);
-  downloadFile(csv, `material-orders-${new Date().toISOString().split('T')[0]}.csv`);
+  downloadFile(csv, `material-orders-${getLocalDateString()}.csv`);
   showToast('Material orders exported as CSV');
 }
 
 async function exportFullBackup() {
   const data = await exportAllData();
   const json = JSON.stringify(data, null, 2);
-  downloadFile(json, `project-mafia-backup-${new Date().toISOString().split('T')[0]}.json`, 'application/json');
+  downloadFile(json, `project-mafia-backup-${getLocalDateString()}.json`, 'application/json');
   showToast('Full cloud backup downloaded');
 }

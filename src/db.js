@@ -18,7 +18,7 @@ import {
 } from './firebase.js';
 import catalogData from './data/catalog.json';
 import { defaultProjectRecipes } from './data/projectRecipes.js';
-import { normalizeId, idsEqual, getDisplayId, round2 } from './utils.js';
+import { normalizeId, idsEqual, getDisplayId, round2, getLocalDateString, findCatalogMatch } from './utils.js';
 
 // In-memory responsive cache for instant UI performance
 const memoryCache = new Map();
@@ -1211,7 +1211,7 @@ export async function autoCreateLinkedMaterialOrder(projectOrder, componentsList
     const newMaterial = {
       customerName: projectOrder.name,
       orderType: 'Project Order',
-      orderDate: projectOrder.orderDate || new Date().toISOString().split('T')[0],
+      orderDate: projectOrder.orderDate || getLocalDateString(),
       materialItem: formattedItems,
       qty: 1,
       unitPrice: 0,
@@ -1282,12 +1282,7 @@ export async function getConsolidatedProcurement(filterMode = 'pending') {
 
     const key = cleanName.toLowerCase();
     if (!componentMap.has(key)) {
-      // Find closest match in catalog
-      const matched = catalog.find(c =>
-        c.name.toLowerCase() === key ||
-        c.name.toLowerCase().includes(key) ||
-        key.includes(c.name.toLowerCase())
-      );
+      const matched = findCatalogMatch(cleanName, catalog);
 
       componentMap.set(key, {
         name: matched ? matched.name : cleanName,
@@ -1457,7 +1452,7 @@ export async function batchOrdersIntoLot(
     }
   }
 
-  const now = new Date().toISOString().split('T')[0];
+  const now = getLocalDateString();
 
   if (!batch) {
     await add('porterBatches', {
@@ -1501,7 +1496,7 @@ export async function getLotPacketData(lotId) {
 
   const batch = batches.find(b => b.lotId === lotId) || {
     lotId,
-    date: new Date().toISOString().split('T')[0],
+    date: getLocalDateString(),
     wholesaler: 'Rajindra Electronics',
     totalPorterCharge: 0,
     ordersCount: 0,
@@ -1573,7 +1568,7 @@ export async function getLotPacketData(lotId) {
     list.components.forEach(item => {
       const key = item.name.toLowerCase().trim();
       if (!masterMap.has(key)) {
-        const matched = catalog.find(c => c.name.toLowerCase() === key || c.name.toLowerCase().includes(key));
+        const matched = findCatalogMatch(item.name, catalog);
         masterMap.set(key, {
           name: matched ? matched.name : item.name,
           category: matched ? matched.category : 'General',
@@ -1600,7 +1595,7 @@ export async function getLotPacketData(lotId) {
     batch,
     lotId,
     wholesaler: batch.wholesaler || 'Rajindra Electronics',
-    date: batch.date || new Date().toISOString().split('T')[0],
+    date: batch.date || getLocalDateString(),
     totalPorterCharge: parseFloat(batch.totalPorterCharge) || 0,
     totalWholesaleCost: parseFloat(totalWholesaleCost.toFixed(2)),
     deliveryCostPerOrder: parseFloat(batch.deliveryCostPerOrder) || 0,

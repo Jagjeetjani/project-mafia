@@ -11,12 +11,12 @@ export const defaultProjectRecipes = [
     defaultPayment: 1600,
     components: [
       { name: 'ESP32 30-Pin Module', qty: 1 },
-      { name: 'Capacitive / Soil Moisture Sensor', qty: 1 },
+      { name: 'Capacitive Soil Moisture', qty: 1 },
       { name: '1-Channel 5V Relay Module', qty: 1 },
       { name: 'Water Pump 5-9V DC (Single)', qty: 1 },
       { name: '8mm Plastic Pipe (per meter)', qty: 1 },
       { name: '400 Tie Point Breadboard', qty: 1 },
-      { name: 'Jumper Cable 1M-1M (pack)', qty: 1 },
+      { name: 'Jumper Cable 1M-1M', qty: 1 },
       { name: '18650 2 Cell Battery Holder', qty: 1 },
       { name: '18650 3.7V 2200mAh Li-ion Cell', qty: 2 }
     ]
@@ -27,12 +27,12 @@ export const defaultProjectRecipes = [
     category: 'Automation & Sensors',
     defaultPayment: 1200,
     components: [
-      { name: 'TowerPro SG90 9G Servo Motor', qty: 1 },
-      { name: 'HC-SR04 Ultrasonic Distance Sensor', qty: 1 },
-      { name: 'Arduino Uno 328 SMD', qty: 1 },
-      { name: '9V Battery HW', qty: 1 },
-      { name: 'Battery Snapper with DC Jack', qty: 1 },
-      { name: 'Jumper Cable 1M-1F (pack)', qty: 1 }
+      { name: 'Servo Motor SG90 180 Degree', qty: 1 },
+      { name: 'HC-SR04 Ultrasonic', qty: 1 },
+      { name: 'Arduino Uno SMD Board', qty: 1 },
+      { name: '9V Battery', qty: 1 },
+      { name: 'Uno 9V DC Cable', qty: 1 },
+      { name: 'Jumper Cable 1M-1F', qty: 1 }
     ]
   },
   {
@@ -47,11 +47,11 @@ export const defaultProjectRecipes = [
       { name: '220E Resistor 5% 0.25W', qty: 2 },
       { name: '10K Resistor 5% 0.25W', qty: 1 },
       { name: 'LM7805 Voltage Regulator', qty: 1 },
-      { name: '0.1uF Ceramic Capacitor', qty: 2 },
-      { name: '9V Battery HW', qty: 1 },
+      { name: '0.1/100kpF Disc Capacitor', qty: 2 },
+      { name: '9V Battery', qty: 1 },
       { name: 'Battery Snapper', qty: 1 },
       { name: '400 Tie Point Breadboard', qty: 1 },
-      { name: 'Jumper Cable 1M-1M (pack)', qty: 1 }
+      { name: 'Jumper Cable 1M-1M', qty: 1 }
     ]
   },
   {
@@ -62,13 +62,13 @@ export const defaultProjectRecipes = [
     components: [
       { name: 'ESP32 30-Pin Module', qty: 1 },
       { name: '1-Channel 5V Relay Module', qty: 1 },
-      { name: '12V DC Fan', qty: 1 },
-      { name: '12V 2A Power Adapter', qty: 1 },
+      { name: '80×25 12V Cooling Fan', qty: 1 },
+      { name: '12V 2A SMPS Adapter', qty: 1 },
       { name: 'LM2596 DC-DC Buck 3A', qty: 1 },
       { name: 'LED 05mm Red', qty: 3 },
       { name: '220E Resistor 5% 0.25W', qty: 3 },
       { name: '400 Tie Point Breadboard', qty: 1 },
-      { name: 'Jumper Cable 1M-1F (pack)', qty: 1 },
+      { name: 'Jumper Cable 1M-1F', qty: 1 },
       { name: 'Mini Rocker Switch', qty: 1 }
     ]
   },
@@ -78,18 +78,18 @@ export const defaultProjectRecipes = [
     category: 'Smart City & Automation',
     defaultPayment: 1600,
     components: [
-      { name: 'Arduino Uno 328 SMD', qty: 1 },
+      { name: 'Arduino Uno SMD Board', qty: 1 },
       { name: 'IR Module Imported', qty: 6 },
       { name: '16×2 I2C Green', qty: 1 },
       { name: 'Servo Motor SG90 180 Degree', qty: 1 },
       { name: 'LED 05mm Green', qty: 5 },
       { name: 'LED 05mm Red', qty: 5 },
       { name: '220E Resistor 5% 0.25W', qty: 10 },
-      { name: '1000uF Capacitor', qty: 1 },
+      { name: '1000/25', qty: 1 },
       { name: '400 Tie Point Breadboard', qty: 1 },
-      { name: 'Jumper Cable 1M-1M (pack)', qty: 1 },
-      { name: 'Jumper Cable 1M-1F (pack)', qty: 1 },
-      { name: 'USB AB Cable 0.5m', qty: 1 }
+      { name: 'Jumper Cable 1M-1M', qty: 1 },
+      { name: 'Jumper Cable 1M-1F', qty: 1 },
+      { name: 'USB A-B Cable 12 inch', qty: 1 }
     ]
   },
   {
@@ -98,12 +98,12 @@ export const defaultProjectRecipes = [
     category: 'Smart City & Automation',
     defaultPayment: 1200,
     components: [
-      { name: 'Arduino Uno 328 SMD', qty: 1 },
+      { name: 'Arduino Uno SMD Board', qty: 1 },
       { name: 'IR Module Imported', qty: 4 },
-      { name: 'LED 05mm White/Blue', qty: 5 },
+      { name: 'LED 5mm White/Blue', qty: 5 },
       { name: '400 Tie Point Breadboard', qty: 1 },
-      { name: 'Jumper Cable 1M-1M (pack)', qty: 1 },
-      { name: 'Jumper Cable 1M-1F (pack)', qty: 2 }
+      { name: 'Jumper Cable 1M-1M', qty: 1 },
+      { name: 'Jumper Cable 1M-1F', qty: 2 }
     ]
   },
   {
@@ -117,7 +117,7 @@ export const defaultProjectRecipes = [
       { name: '16×2 I2C Green', qty: 1 },
       { name: '10mm Goli Buzzer', qty: 1 },
       { name: '400 Tie Point Breadboard', qty: 1 },
-      { name: 'Jumper Cable 1M-1F (pack)', qty: 1 }
+      { name: 'Jumper Cable 1M-1F', qty: 1 }
     ]
   },
   {
@@ -132,7 +132,7 @@ export const defaultProjectRecipes = [
       { name: '400 Tie Point Breadboard', qty: 1 },
       { name: '18650 2-Cell Battery Holder', qty: 1 },
       { name: '18650 3.7V 2200mAh Li-ion Cell', qty: 2 },
-      { name: 'Jumper Cable 1M-1F (pack)', qty: 1 }
+      { name: 'Jumper Cable 1M-1F', qty: 1 }
     ]
   },
   {
@@ -141,9 +141,9 @@ export const defaultProjectRecipes = [
     category: 'IoT & Sensors',
     defaultPayment: 1250,
     components: [
-      { name: 'Arduino Uno 328 SMD', qty: 1 },
+      { name: 'Arduino Uno SMD Board', qty: 1 },
       { name: '16×2 I2C Green', qty: 1 },
-      { name: 'HC-SR04 Ultrasonic Distance Sensor', qty: 1 },
+      { name: 'HC-SR04 Ultrasonic', qty: 1 },
       { name: '1-Channel 5V Relay Module', qty: 1 },
       { name: 'Water Pump 5-9V DC (Single)', qty: 1 },
       { name: '8mm Plastic Pipe (per meter)', qty: 1 },
@@ -162,7 +162,7 @@ export const defaultProjectRecipes = [
       { name: '12V Solenoid Lock', qty: 1 },
       { name: '1-Channel 5V Relay Module', qty: 1 },
       { name: 'LM2596 DC-DC Buck 3A', qty: 1 },
-      { name: '12V 2A Power Adapter', qty: 1 },
+      { name: '12V 2A SMPS Adapter', qty: 1 },
       { name: '400 Tie Point Breadboard', qty: 1 }
     ]
   },
@@ -172,13 +172,13 @@ export const defaultProjectRecipes = [
     category: 'Renewable Energy',
     defaultPayment: 1300,
     components: [
-      { name: 'Arduino Uno 328 SMD', qty: 1 },
+      { name: 'Arduino Uno SMD Board', qty: 1 },
       { name: 'Solar Panel 04V 100mA (70x70mm)', qty: 1 },
       { name: 'Servo Motor SG90 180 Degree', qty: 1 },
       { name: 'LDR 05mm', qty: 2 },
       { name: '10K Resistor 5% 0.25W', qty: 5 },
       { name: '400 Tie Point Breadboard', qty: 1 },
-      { name: 'USB AB Cable 0.5m', qty: 1 }
+      { name: 'USB A-B Cable 12 inch', qty: 1 }
     ]
   },
   {
@@ -190,7 +190,7 @@ export const defaultProjectRecipes = [
       { name: 'ESP32 30-Pin Module', qty: 1 },
       { name: 'RFID Reader RC522', qty: 1 },
       { name: 'RFID Key Chain 13.56MHz', qty: 2 },
-      { name: 'PIR Sensor SR501', qty: 1 },
+      { name: 'PIR SR501', qty: 1 },
       { name: '10mm Goli Buzzer', qty: 1 },
       { name: 'LED 05mm Red', qty: 5 },
       { name: 'LED 05mm Green', qty: 5 },
@@ -207,8 +207,8 @@ export const defaultProjectRecipes = [
       { name: 'Solar Panel 04V 100mA (70x70mm)', qty: 1 },
       { name: 'AUX Cable 4FT', qty: 1 },
       { name: '100E Resistor 5% 0.25W', qty: 5 },
-      { name: 'Speaker 2.5 Inch / Amplifier', qty: 1 },
-      { name: '9V Battery HW', qty: 1 },
+      { name: 'Speaker 2.5 inch', qty: 1 },
+      { name: '9V Battery', qty: 1 },
       { name: 'Battery Snapper', qty: 1 }
     ]
   },
@@ -218,13 +218,13 @@ export const defaultProjectRecipes = [
     category: 'Sensors & Automation',
     defaultPayment: 1650,
     components: [
-      { name: 'Arduino Uno 328 SMD', qty: 1 },
-      { name: 'Hall Effect Magnetic Sensor Module', qty: 1 },
+      { name: 'Arduino Uno SMD Board', qty: 1 },
+      { name: 'Hall Sensor 3Pin', qty: 1 },
       { name: '16×2 I2C Green', qty: 1 },
       { name: 'Servo Motor SG90 180 Degree', qty: 1 },
       { name: '10mm Goli Buzzer', qty: 1 },
       { name: '400 Tie Point Breadboard', qty: 1 },
-      { name: 'Jumper Cable 1M-1M (pack)', qty: 1 }
+      { name: 'Jumper Cable 1M-1M', qty: 1 }
     ]
   },
   {
@@ -233,12 +233,12 @@ export const defaultProjectRecipes = [
     category: 'Environmental & Sensors',
     defaultPayment: 850,
     components: [
-      { name: 'Arduino Uno 328 SMD', qty: 1 },
+      { name: 'Arduino Uno SMD Board', qty: 1 },
       { name: 'DHT11 Sensor Module', qty: 1 },
       { name: '16×2 I2C Green', qty: 1 },
       { name: 'L298 Motor Driver Board', qty: 1 },
-      { name: '12V DC Fan', qty: 1 },
-      { name: '12V 2A Power Adapter', qty: 1 },
+      { name: '80×25 12V Cooling Fan', qty: 1 },
+      { name: '12V 2A SMPS Adapter', qty: 1 },
       { name: '400 Tie Point Breadboard', qty: 1 }
     ]
   },
@@ -249,9 +249,9 @@ export const defaultProjectRecipes = [
     defaultPayment: 1400,
     components: [
       { name: 'Robot Smart Chassis 4 Wheels', qty: 1 },
-      { name: 'Arduino Uno 328 SMD', qty: 1 },
+      { name: 'Arduino Uno SMD Board', qty: 1 },
       { name: 'L298 Motor Driver Board', qty: 1 },
-      { name: 'HC-SR04 Ultrasonic Distance Sensor', qty: 1 },
+      { name: 'HC-SR04 Ultrasonic', qty: 1 },
       { name: 'Servo Motor SG90 180 Degree', qty: 1 },
       { name: '18650 2-Cell Battery Holder', qty: 1 },
       { name: '18650 3.7V 2200mAh Li-ion Cell', qty: 2 }
@@ -263,14 +263,14 @@ export const defaultProjectRecipes = [
     category: 'Sensors & Lighting',
     defaultPayment: 850,
     components: [
-      { name: 'Arduino Uno 328 SMD', qty: 1 },
-      { name: 'LDR 05mm / LDR Module', qty: 1 },
+      { name: 'Arduino Uno SMD Board', qty: 1 },
+      { name: 'LDR 05mm', qty: 1 },
       { name: '10K Resistor 5% 0.25W', qty: 1 },
       { name: '220E Resistor 5% 0.25W', qty: 2 },
       { name: 'LED 05mm Red', qty: 3 },
       { name: '400 Tie Point Breadboard', qty: 1 },
-      { name: 'USB AB Cable 0.5m', qty: 1 },
-      { name: 'Jumper Cable 1M-1M (pack)', qty: 1 }
+      { name: 'USB A-B Cable 12 inch', qty: 1 },
+      { name: 'Jumper Cable 1M-1M', qty: 1 }
     ]
   },
   {
@@ -285,7 +285,7 @@ export const defaultProjectRecipes = [
       { name: '10mm Goli Buzzer', qty: 1 },
       { name: '16×2 I2C Green', qty: 1 },
       { name: '400 Tie Point Breadboard', qty: 1 },
-      { name: 'Jumper Cable 1M-1F (pack)', qty: 1 }
+      { name: 'Jumper Cable 1M-1F', qty: 1 }
     ]
   }
 ];

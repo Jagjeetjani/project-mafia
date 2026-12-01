@@ -3,7 +3,7 @@
  * With Auto-sync wholesale material pricing, manual misc expenses, WhatsApp notifications, and box slips
  */
 import {
-  getProjectOrders, add, update, remove, getProjectStats, getAll,
+  getProjectOrders, add, update, remove, getProjectStats, getAll, count,
   linkProjectToMaterial, getProjectTemplates, saveProjectTemplate,
   searchCatalog, autoCreateLinkedMaterialOrder, restoreFromTrash,
   syncProjectTask
@@ -11,9 +11,10 @@ import {
 import { seedProjectOrders } from '../seedData.js';
 import {
   formatCurrency, formatDate, normalizeStatus, getStatusLabel,
-  showToast, showConfirm, debounce, formatDateForInput,
+  showToast, showConfirm, showPrompt, debounce, formatDateForInput,
   sanitizePhoneForWhatsApp, getPaymentAging, showUndoToast,
-  escapeHtml, sanitizeUrl, normalizeId, idsEqual, getDisplayId
+  escapeHtml, sanitizeUrl, normalizeId, idsEqual, getDisplayId, triggerSafePrint,
+  isAlreadyBound, createModalAbortSignal, closeModalOverlay, getLocalDateString, findCatalogMatch
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
 import { openLotPdfModal } from './materials.js';
@@ -343,6 +344,9 @@ function renderPagination() {
 }
 
 function bindProjectEvents() {
+  const tbody = document.getElementById('project-tbody');
+  if (isAlreadyBound(tbody)) return;
+
   // Search
   const searchInput = document.getElementById('project-search');
   if (searchInput) {
@@ -483,31 +487,31 @@ function openWhatsAppDialog(order) {
       <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
     </div>
     <div class="modal-body">
-      <p style="color:var(--text-secondary); margin-bottom:16px;">Send instant WhatsApp update to <strong>+${escapeHtml(cleanPhone)}</strong>:</p>
+      <p style="color:var(--text-secondary); margin-bottom:16px;">${cleanPhone ? `Send instant WhatsApp update to <strong>+${escapeHtml(cleanPhone)}</strong>:` : '<span style="color:var(--text-warning); font-weight:600;">No valid phone number on file — please add a 10-digit phone number first.</span>'}</p>
       
       <div style="display:flex; flex-direction:column; gap:12px;">
         <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
           <strong style="color:var(--accent-green); display:block; margin-bottom:6px;">Option 1: Project Ready for Pickup</strong>
           <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReady)}"</p>
-          <a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReady)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
+          ${cleanPhone ? `<a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReady)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
             <span class="material-icons-round">send</span> Send Ready Update
-          </a>
+          </a>` : '<button type="button" class="btn-secondary" disabled style="opacity:0.5; cursor:not-allowed;">Phone Number Missing</button>'}
         </div>
 
         <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
           <strong style="color:var(--accent-orange); display:block; margin-bottom:6px;">Option 2: Pending Payment Reminder</strong>
           <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReminder)}"</p>
-          <a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReminder)}" target="_blank" rel="noopener noreferrer" class="btn-secondary" style="display:inline-flex;">
+          ${cleanPhone ? `<a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReminder)}" target="_blank" rel="noopener noreferrer" class="btn-secondary" style="display:inline-flex;">
             <span class="material-icons-round">send</span> Send Payment Reminder
-          </a>
+          </a>` : '<button type="button" class="btn-secondary" disabled style="opacity:0.5; cursor:not-allowed;">Phone Number Missing</button>'}
         </div>
 
         <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
           <strong style="color:var(--accent-blue); display:block; margin-bottom:6px;">Option 3: Component Sourcing Update</strong>
           <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgWaiting)}"</p>
-          <a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgWaiting)}" target="_blank" rel="noopener noreferrer" class="btn-secondary" style="display:inline-flex;">
+          ${cleanPhone ? `<a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgWaiting)}" target="_blank" rel="noopener noreferrer" class="btn-secondary" style="display:inline-flex;">
             <span class="material-icons-round">send</span> Send Sourcing Update
-          </a>
+          </a>` : '<button type="button" class="btn-secondary" disabled style="opacity:0.5; cursor:not-allowed;">Phone Number Missing</button>'}
         </div>
       </div>
     </div>
@@ -533,7 +537,7 @@ function openHardwareBoxSlip(order) {
   const pending = parseFloat(order.pending) || 0;
 
   container.innerHTML = `
-    <div class="modal-header">
+    <div class="modal-header no-print">
       <h2>Project Box / Hardware Slip</h2>
       <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
     </div>
@@ -593,7 +597,7 @@ function openHardwareBoxSlip(order) {
         </div>
       </div>
     </div>
-    <div class="modal-footer">
+    <div class="modal-footer no-print">
       <button class="btn-secondary" id="modal-cancel">Close</button>
       <button class="btn-primary" id="btn-print-box-slip">
         <span class="material-icons-round">print</span> Print Slip
@@ -607,7 +611,7 @@ function openHardwareBoxSlip(order) {
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 
   document.getElementById('btn-print-box-slip').onclick = () => {
-    window.print();
+    triggerSafePrint('modal');
   };
 }
 
@@ -725,7 +729,7 @@ export async function openProjectModal(order = null) {
         </div>
         <div class="form-group">
           <label class="form-label">Order Date</label>
-          <input class="form-input" type="date" name="orderDate" value="${formatDateForInput(order?.orderDate) || new Date().toISOString().split('T')[0]}" />
+          <input class="form-input" type="date" name="orderDate" value="${formatDateForInput(order?.orderDate) || getLocalDateString()}" />
         </div>
         <div class="form-group">
           <label class="form-label">Due Date</label>
@@ -907,7 +911,7 @@ export async function openProjectModal(order = null) {
       searchCatalog('').then(catalog => {
         let estCost = 0;
         bomItems.forEach(item => {
-          const matched = catalog.find(c => c.name.toLowerCase() === item.name.toLowerCase());
+          const matched = findCatalogMatch(item.name, catalog);
           if (matched && matched.wholesale_unit_cost) {
             estCost += (matched.wholesale_unit_cost * (item.qty || 1));
           }
@@ -1028,7 +1032,12 @@ export async function openProjectModal(order = null) {
 
   // Save current BOM as custom Project Recipe
   document.getElementById('btn-save-as-recipe')?.addEventListener('click', async () => {
-    const title = projectNameInput.value.trim() || prompt('Enter a name for this Project Recipe:');
+    const title = projectNameInput.value.trim() || await showPrompt({
+      title: 'Save Project Recipe',
+      label: 'Recipe Name',
+      placeholder: 'e.g. Smart Irrigation System',
+      confirmText: 'Save Recipe'
+    });
     if (!title) return;
     if (bomItems.length === 0) {
       showToast('Please add at least one component before saving as recipe', 'error');
@@ -1054,12 +1063,13 @@ export async function openProjectModal(order = null) {
     recipeSelect.appendChild(opt);
   });
 
-  // Close dropdown on click outside
+  // Close dropdown on click outside (scoped with AbortSignal so it never leaks across modal opens)
+  const modalSignal = createModalAbortSignal();
   document.addEventListener('click', (e) => {
     if (!e.target.closest('.bom-add-box')) {
       bomDropdown.classList.add('hidden');
     }
-  });
+  }, { signal: modalSignal });
 
   // Initial render of BOM items
   renderBomList();
@@ -1095,9 +1105,9 @@ export async function openProjectModal(order = null) {
   updateLiveCalc();
 
   // Close handlers
-  document.getElementById('modal-close').onclick = () => overlay.classList.add('hidden');
-  document.getElementById('modal-cancel').onclick = () => overlay.classList.add('hidden');
-  overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
+  document.getElementById('modal-close').onclick = () => closeModalOverlay();
+  document.getElementById('modal-cancel').onclick = () => closeModalOverlay();
+  overlay.onclick = (e) => { if (e.target === overlay) closeModalOverlay(); };
 
   // Save handler
   document.getElementById('modal-save').onclick = async () => {
@@ -1180,10 +1190,10 @@ export async function openProjectModal(order = null) {
         }
       }
 
-      overlay.classList.add('hidden');
+      closeModalOverlay();
       await loadProjectOrders();
       renderProjectStats();
-      updateBadges();
+      await updateBadges();
     } catch (err) {
       showToast('Error saving order: ' + err.message, 'error');
     }
@@ -1191,7 +1201,10 @@ export async function openProjectModal(order = null) {
 }
 
 async function updateBadges() {
-  const count = currentOrders.length;
+  const totalCount = await count('projectOrders');
   const badge = document.getElementById('badge-projects');
-  if (badge) badge.textContent = count;
+  const bottomBadge = document.getElementById('bottom-badge-projects');
+  if (badge) badge.textContent = totalCount;
+  if (bottomBadge) bottomBadge.textContent = totalCount;
+  window.dispatchEvent(new CustomEvent('pm-badges-dirty'));
 }

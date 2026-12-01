@@ -2,8 +2,8 @@
  * Porter Delivery Batches & Allocation Page
  * Matches user's exact spreadsheet for batching wholesaler deliveries & dynamic per-order cost division
  */
-import { getPorterBatches, getAll, add, update, remove, restoreFromTrash, syncPorterBatchAllocation } from '../db.js';
-import { formatCurrency, formatDate, showToast, showConfirm, showUndoToast, formatDateForInput, escapeHtml, normalizeId, idsEqual } from '../utils.js';
+import { getPorterBatches, getAll, count, add, update, remove, restoreFromTrash, syncPorterBatchAllocation } from '../db.js';
+import { formatCurrency, formatDate, showToast, showConfirm, showUndoToast, formatDateForInput, escapeHtml, normalizeId, idsEqual, isAlreadyBound, getLocalDateString } from '../utils.js';
 import { isAdmin } from '../auth.js';
 import { openLotPdfModal } from './materials.js';
 
@@ -88,6 +88,16 @@ async function loadBatches() {
 
   renderBatchStats(allBatches);
   renderBatchTable();
+  await updateBatchBadges(allBatches.length);
+}
+
+async function updateBatchBadges(totalCount) {
+  const n = typeof totalCount === 'number' ? totalCount : await count('porterBatches');
+  const badge = document.getElementById('badge-batches');
+  const bottomBadge = document.getElementById('bottom-badge-batches');
+  if (badge) badge.textContent = n;
+  if (bottomBadge) bottomBadge.textContent = n;
+  window.dispatchEvent(new CustomEvent('pm-badges-dirty'));
 }
 
 function renderBatchStats(allBatches) {
@@ -203,6 +213,9 @@ function renderBatchTable() {
 }
 
 function bindBatchEvents() {
+  const tbody = document.getElementById('batches-tbody');
+  if (isAlreadyBound(tbody)) return;
+
   document.getElementById('btn-add-batch')?.addEventListener('click', () => {
     openBatchModal();
   });
@@ -297,7 +310,7 @@ export function openBatchModal(batch = null) {
         </div>
         <div class="form-group">
           <label class="form-label">Delivery Date</label>
-          <input class="form-input" type="date" name="date" value="${escapeHtml(formatDateForInput(batch?.date) || new Date().toISOString().split('T')[0])}" required />
+          <input class="form-input" type="date" name="date" value="${escapeHtml(formatDateForInput(batch?.date) || getLocalDateString())}" required />
         </div>
         <div class="form-group">
           <label class="form-label">Wholesaler</label>

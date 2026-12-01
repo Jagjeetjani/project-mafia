@@ -7,10 +7,10 @@
 import {
   getWorkTasks, getTeamMembers, updateTaskStatus, addTaskComment,
   getStaffExpenses, getExpenseStats, settleStaffExpense,
-  add, update, remove, getById, getAll
+  add, update, remove, getById, getAll, count
 } from '../db.js';
 import { getCurrentUser, isAdmin, isWorker } from '../auth.js';
-import { formatDate, formatCurrency, showToast, showConfirm, debounce, escapeHtml, sanitizeUrl, normalizeId, idsEqual, getDisplayId } from '../utils.js';
+import { formatDate, formatCurrency, showToast, showConfirm, debounce, escapeHtml, sanitizeUrl, normalizeId, idsEqual, getDisplayId, isAlreadyBound, getLocalDateString, showPrompt } from '../utils.js';
 
 let currentTasks = [];
 let currentMembers = [];
@@ -143,6 +143,16 @@ async function loadTasks() {
   currentTasks = await getWorkTasks(filters);
   renderTaskStats();
   renderTaskCards();
+  await updateWorkBadges();
+}
+
+async function updateWorkBadges() {
+  const totalTasks = await count('workTasks');
+  const badgeT = document.getElementById('badge-tasks');
+  const bottomT = document.getElementById('bottom-badge-tasks');
+  if (badgeT) badgeT.textContent = totalTasks;
+  if (bottomT) bottomT.textContent = totalTasks;
+  window.dispatchEvent(new CustomEvent('pm-badges-dirty'));
 }
 
 async function renderTaskStats() {
@@ -397,6 +407,9 @@ function renderTaskCards() {
 }
 
 function bindWorkEvents() {
+  const container = document.getElementById('tasks-container');
+  if (isAlreadyBound(container)) return;
+
   // Admin View Mode Toggle (My Work vs All Team)
   document.querySelectorAll('#admin-work-toggle .segment-btn').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -486,7 +499,12 @@ function bindWorkEvents() {
 
     if (revisionBtn && isAdmin()) {
       const id = normalizeId(revisionBtn.dataset.id);
-      const note = prompt('Enter revision feedback for worker:');
+      const note = await showPrompt({
+        title: 'Request Revision',
+        label: 'Revision Feedback for Worker',
+        placeholder: 'Describe changes needed...',
+        confirmText: 'Send Revision'
+      });
       if (note) {
         const user = getCurrentUser();
         await addTaskComment(id, user?.name || 'Admin', `🚨 Revision requested: ${note}`);
@@ -648,7 +666,7 @@ export async function openLogExpenseModal(linkedProjectId = null) {
       status: 'pending', // pending, reimbursed
       workerId: user?.id || 1,
       workerName: user?.name || 'Staff',
-      date: new Date().toISOString().split('T')[0],
+      date: getLocalDateString(),
       createdAt: new Date().toISOString()
     };
 

@@ -4,7 +4,7 @@
  */
 import { getAll, add, update, remove } from '../db.js';
 import { isAdmin, hashPin } from '../auth.js';
-import { showToast, showConfirm, escapeHtml, sanitizeCssColor, normalizeId, idsEqual, getDisplayId } from '../utils.js';
+import { showToast, showConfirm, escapeHtml, sanitizeCssColor, normalizeId, idsEqual, getDisplayId, isAlreadyBound } from '../utils.js';
 
 let currentMembers = [];
 
@@ -144,6 +144,9 @@ async function loadTeamMembers() {
 }
 
 function bindTeamEvents() {
+  const tbody = document.getElementById('team-tbody');
+  if (isAlreadyBound(tbody)) return;
+
   document.getElementById('btn-add-member')?.addEventListener('click', () => {
     openMemberModal();
   });

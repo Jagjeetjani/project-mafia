@@ -91,3 +91,52 @@
   - `dist/assets/vendor-firebase-21rVxgaG.js`: `159.03 kB` (`gzip: 48.19 kB`)
   - `dist/assets/vendor-chart-C-VDHXXq.js`: `202.13 kB` (`gzip: 69.27 kB`)
   - `dist/assets/index-vvlQTqx-.js`: `592.46 kB` (`gzip: 150.24 kB`)
+
+---
+
+## Phase 3 Verification Run (2026-12-01)
+
+### 1. Full Automated Regression Suite (`npm test` -> `vitest run`)
+- **Command:** `npm test`
+- **Status:** **PASS — 51 / 51 tests passed across 9 test files** (`0` failed, `0` skipped, `21.35s`)
+- **Breakdown:**
+  - **Phase 1 & Phase 2 Suites (6 files, 31 / 31 passed):** `tests/phase1-security.test.js` (`14/14`), `tests/phase2-firebase-keys.test.js` (`1/1`), `tests/phase2-db-integrity.test.js` (`7/7`), `tests/phase2-lot-and-batches.test.js` (`2/2`), `tests/phase2-invoices.test.js` (`3/3`), `tests/phase2-workflow-accounting.test.js` (`4/4`) — all green with zero regressions.
+  - `tests/phase3-print-and-listeners.test.js`: **6 / 6 passed**:
+    1. `@media print` in `src/styles/main.css` contains zero `body * { visibility: hidden; }`, configures `body.printing-modal`, `.lot-modal-scroll` height/overflow reset, `.lot-print-page` page breaks, and invoice/procurement print targets (`PASS`).
+    2. Multi-page LOT packet (`LOT-12` with 3 orders) renders 4 `.lot-print-page` sheets (`Page 1` Master + `List 1..3`), toggles `printing-modal` on print, and cleans up on `afterprint` (`PASS`).
+    3. Consolidated Procurement print falls back cleanly to `triggerSafePrint('modal')` when `window.open` returns `null` under a popup blocker (`PASS`).
+    4. Hardware Box Slip prints in modal mode (`#btn-print-box-slip`) and Invoice Preview tabs (`#printable-customer-invoice`, `#printable-profit-report`, `#printable-procurement-sheet`) render without undefined `.toFixed()` crashes and print in page mode (`PASS`).
+    5. Calling `init*()` 5× in sequence across all 10 interactive page views executes single clicks (delete, dashboard refresh chart rebuild, CSV file picker trigger) exactly once per click (`PASS`).
+    6. Opening and closing `openProjectModal`, `openMaterialModal`, and `openInvoiceStudioModal` 10× each aborts all `30 / 30` `document` click `AbortSignal` listeners cleanly (`PASS`).
+  - `tests/phase3-parsing-dates-catalog.test.js`: **7 / 7 passed**:
+    1. RFC-4180 `parseCSV` preserves commas in quotes, `""` escapes, LF/CRLF multiline cells, UTF-8 BOM, Unicode (`₹`, Hindi, emojis), and empty fields (`PASS`).
+    2. `sanitizePhoneForWhatsApp` normalizes `09888284126`, `+91 098882 84126`, `0091-...`, `9888284126`, preserves valid non-IN E.164 numbers, and rejects empty/invalid values (`PASS`).
+    3. WhatsApp dialogs in `projects.js`, `materials.js`, and `assignments.js` generate `wa.me/919888284126` links cleanly, never render broken `wa.me/?text=` links for invalid phones, and close cleanly via `#modal-cancel` (`PASS`).
+    4. Zero raw `toISOString().split(` calls exist in `src/` (`PASS`).
+    5. Midnight local time (`00:15` local) produces local `YYYY-MM-DD` dates in `getLocalDateString()`, `calculateInvoice()`, `formatDate()`, `formatDateForInput()`, and `getPaymentAging()` (`PASS`).
+    6. `findCatalogMatch()` accurately matches `>= 136 / 140` curated `defaultProjectRecipes` items against real `src/data/catalog.json` `wholesale_unit_cost` without false substring matches (`12V Solenoid Lock`, `LM7805 Voltage Regulator`, `IR LED 5mm`, `NPN Phototransistor 5mm (L14G2)` return `null`) (`PASS`).
+    7. `parseComponentsFromText()` populates exact catalog `wholesale_unit_cost` and `gst_rate`, keeping non-catalog parts at `0` (`PASS`).
+  - `tests/phase3-ui-workflows.test.js`: **7 / 7 passed**:
+    1. `normalizeStatus` & `getStatusLabel` handle `in_progress`, `printing`, and `review` (`Writing / Designing`, `Printing / Binding`, `Ready for Review`), matching `.status-badge` CSS and Assignment Order table rendering (`PASS`).
+    2. Customer 360 aggregates `projectOrders`, `materialOrders`, and `assignmentOrders` by normalized phone OR name matching (`totalSpent: ₹4,900.00`, `totalReceived: ₹2,900.00`, `totalPending: ₹2,000.00`), renders all 3 sections in `openCustomerHistoryModal()`, and deduplicates/syncs Creative-only customers in `autoSyncCustomers()` (`PASS`).
+    3. `index.html` initializes bottom nav badges to `0`, and `updateSidebarBadges()` + page modules keep desktop `#badge-*` and mobile `#bottom-badge-*` synchronized across mutations (`PASS`).
+    4. Zero `prompt(` calls in `src/`, viewport pinch-to-zoom enabled in `index.html`, and responsive breakpoints present (`1024px`, `768px`, `480px`, `420px`) (`PASS`).
+    5. Stacked `showPrompt` on `#submodal-overlay` (`z-index: 10050`) saves a custom recipe from `openProjectModal` without clearing unsaved project fields or BOM items (`PASS`).
+    6. Stacked `showMultiInputModal` on `#submodal-overlay` adds a custom item with GST% inside `openInvoiceStudioModal` without closing or resetting studio state (`PASS`).
+    7. `workPortal.js` Request Revision workflow uses non-blocking `showPrompt` modal and updates status & comments cleanly (`PASS`).
+
+### 2. Production Bundle Check (`npm run build` -> `vite build`)
+- **Command:** `npm run build`
+- **Status:** **PASS** (exit code 0, `40 modules transformed`, `768ms`)
+- **Bundle Output:**
+  - `dist/index.html`: `10.21 kB` (`gzip: 2.53 kB`)
+  - `dist/assets/index-ByYzEcS9.css`: `55.00 kB` (`gzip: 9.88 kB`)
+  - `dist/assets/vendor-idb-upVQYa_o.js`: `3.27 kB` (`gzip: 1.32 kB`)
+  - `dist/assets/seed-data-DPmF5FBp.js`: `40.65 kB` (`gzip: 7.27 kB`)
+  - `dist/assets/vendor-firebase-21rVxgaG.js`: `159.03 kB` (`gzip: 48.19 kB`)
+  - `dist/assets/vendor-chart-C-VDHXXq.js`: `202.13 kB` (`gzip: 69.27 kB`)
+  - `dist/assets/index-Dkm3UZaX.js`: `606.16 kB` (`gzip: 154.09 kB`)
+
+### 3. Static Regression Pattern Scan
+- Verified `0` matches for `\bprompt\(` and `toISOString\(\)\.split\(` across `src/`.
+- Verified `0` matches for `maximum-scale` and `user-scalable` restrictions in `index.html`.

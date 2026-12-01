@@ -12,7 +12,8 @@ import {
   formatCurrency, formatDate, normalizeStatus, getStatusLabel,
   showToast, showConfirm, debounce, formatDateForInput,
   sanitizePhoneForWhatsApp, getPaymentAging, showUndoToast,
-  escapeHtml, normalizeId, idsEqual, getDisplayId
+  escapeHtml, normalizeId, idsEqual, getDisplayId, triggerSafePrint,
+  isAlreadyBound, createModalAbortSignal, closeModalOverlay, getLocalDateString
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
 import { openInvoiceStudioModal, showInvoicePreview } from './invoices.js';
@@ -443,6 +444,9 @@ function renderPagination() {
 }
 
 function bindMaterialEvents() {
+  const tbody = document.getElementById('material-tbody');
+  if (isAlreadyBound(tbody)) return;
+
   // Search
   const searchInput = document.getElementById('material-search');
   if (searchInput) {
@@ -662,34 +666,40 @@ function openMaterialWhatsAppDialog(order) {
       <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
     </div>
     <div class="modal-body">
-      <p style="color:var(--text-secondary); margin-bottom:16px;">Send instant WhatsApp update to <strong>+${escapeHtml(cleanPhone)}</strong>:</p>
+      <p style="color:var(--text-secondary); margin-bottom:16px;">${cleanPhone ? `Send instant WhatsApp update to <strong>+${escapeHtml(cleanPhone)}</strong>:` : '<span style="color:var(--text-warning); font-weight:600;">No valid phone number on file — please add a contact number first.</span>'}</p>
       
       <div style="display:flex; flex-direction:column; gap:12px;">
         <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
           <strong style="color:var(--accent-green); display:block; margin-bottom:6px;">Option 1: Order Ready for Pickup / Dispatch</strong>
           <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReady)}"</p>
-          <a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReady)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
+          ${cleanPhone ? `<a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReady)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
             <span class="material-icons-round">send</span>
             <span>Send Order Ready</span>
-          </a>
+          </a>` : '<button type="button" class="btn-secondary" disabled style="opacity:0.5; cursor:not-allowed;">Phone Number Missing</button>'}
         </div>
 
         ${balance > 0 ? `
           <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
             <strong style="color:var(--text-warning); display:block; margin-bottom:6px;">Option 2: Payment Reminder (${escapeHtml(formatCurrency(balance))})</strong>
             <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReminder)}"</p>
-            <a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReminder)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
+            ${cleanPhone ? `<a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReminder)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
               <span class="material-icons-round">send</span>
               <span>Send Payment Reminder</span>
-            </a>
+            </a>` : '<button type="button" class="btn-secondary" disabled style="opacity:0.5; cursor:not-allowed;">Phone Number Missing</button>'}
           </div>
         ` : ''}
       </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-secondary" id="modal-cancel">Close</button>
     </div>
   `;
 
   overlay.classList.remove('hidden');
   document.getElementById('modal-close')?.addEventListener('click', () => {
+    overlay.classList.add('hidden');
+  });
+  document.getElementById('modal-cancel')?.addEventListener('click', () => {
     overlay.classList.add('hidden');
   });
   overlay.onclick = (e) => {
@@ -727,7 +737,7 @@ export async function openConsolidatedProcurementModal() {
 
   function renderView() {
     container.innerHTML = `
-      <div class="modal-header">
+      <div class="modal-header no-print">
         <div>
           <h2 style="display:flex; align-items:center; gap:8px;">
             <span class="material-icons-round" style="color:var(--accent-purple); font-size:26px;">inventory_2</span>
@@ -744,7 +754,7 @@ export async function openConsolidatedProcurementModal() {
 
       <div class="modal-body" style="display:flex; flex-direction:column; gap:16px;">
         <!-- METRICS ROW -->
-        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:12px;">
+        <div class="no-print" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:12px;">
           <div style="background:var(--bg-tertiary); padding:12px; border-radius:var(--radius-md); border:1px solid var(--border-primary); text-align:center;">
             <div style="font-size:0.75rem; color:var(--text-tertiary); font-weight:600; text-transform:uppercase;">Unique Parts</div>
             <div style="font-size:1.3rem; font-weight:800; color:var(--accent-primary-light); margin-top:4px;">${procurement.totalUniqueItems}</div>
@@ -764,7 +774,7 @@ export async function openConsolidatedProcurementModal() {
         </div>
 
         <!-- ACTION TOOLBAR -->
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; background:var(--bg-card); padding:12px; border-radius:var(--radius-md); border:1px solid var(--border-secondary);">
+        <div class="no-print" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; background:var(--bg-card); padding:12px; border-radius:var(--radius-md); border:1px solid var(--border-secondary);">
           <div style="display:flex; align-items:center; gap:8px;">
             <label style="font-size:0.8rem; color:var(--text-secondary); font-weight:600;">Scope:</label>
             <select id="procure-filter-select" class="form-select" style="min-width:200px; padding:6px 10px; font-size:0.85rem;">
@@ -790,7 +800,7 @@ export async function openConsolidatedProcurementModal() {
         </div>
 
         <!-- INLINE BATCH CREATOR FORM (TOGGLEABLE) -->
-        <div id="batch-creator-box" class="procurement-batch-box hidden">
+        <div id="batch-creator-box" class="procurement-batch-box no-print hidden">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <strong style="color:var(--text-primary); font-size:0.95rem; display:flex; align-items:center; gap:6px;">
               <span class="material-icons-round" style="color:var(--accent-primary-light);">local_shipping</span>
@@ -824,7 +834,7 @@ export async function openConsolidatedProcurementModal() {
         </div>
 
         <!-- CONSOLIDATED COMPONENTS TABLE -->
-        <div class="procurement-table-scroll">
+        <div class="procurement-table-scroll no-print">
           <table class="data-table" style="font-size:0.85rem;">
             <thead>
               <tr>
@@ -904,7 +914,7 @@ export async function openConsolidatedProcurementModal() {
 
       </div>
 
-      <div class="modal-footer">
+      <div class="modal-footer no-print">
         <button class="btn-secondary" id="modal-cancel">Close</button>
       </div>
     `;
@@ -995,37 +1005,53 @@ export async function openConsolidatedProcurementModal() {
       renderView();
       await loadMaterialOrders();
       renderMaterialStats();
+      await updateBadges();
     });
 
-    // Print button
+    // Print button with automatic inline fallback if popup blocker is active
     document.getElementById('btn-print-procure-sheet')?.addEventListener('click', () => {
       const printSheet = document.getElementById('printable-procurement-sheet');
       if (!printSheet) return;
-      const printWindow = window.open('', '_blank');
-      if (!printWindow) {
-        showToast('Pop-up blocked — please allow pop-ups or use browser Print.', 'warning');
+      let printWindow = null;
+      try {
+        printWindow = window.open('', '_blank', 'width=960,height=720');
+      } catch {
+        printWindow = null;
+      }
+
+      if (!printWindow || printWindow.closed || typeof printWindow.document?.write !== 'function') {
+        showToast('Pop-up blocked — printing directly via browser print dialog.', 'info');
+        triggerSafePrint('modal');
         return;
       }
-      printWindow.document.write(`
-        <html>
-          <head>
-            <title>Wholesaler Procurement Sheet - Project Mafia</title>
-            <style>
-              body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 20px; color: #111; }
-              table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 13px; }
-              th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
-              th { background: #f4f4f4; }
-              .header { border-bottom: 2px solid #000; padding-bottom: 10px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; }
-            </style>
-          </head>
-          <body>
-            ${printSheet.innerHTML}
-          </body>
-        </html>
-      `);
-      printWindow.document.close();
-      printWindow.focus();
-      printWindow.print();
+
+      try {
+        printWindow.document.open();
+        printWindow.document.write(`
+          <!DOCTYPE html>
+          <html>
+            <head>
+              <title>Wholesaler Procurement Sheet - Project Mafia</title>
+              <style>
+                body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 20px; color: #111; }
+                table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 13px; }
+                th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+                th { background: #f4f4f4; }
+                .header { border-bottom: 2px solid #000; padding-bottom: 10px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; }
+              </style>
+            </head>
+            <body>
+              ${printSheet.innerHTML}
+            </body>
+          </html>
+        `);
+        printWindow.document.close();
+        printWindow.focus();
+        printWindow.print();
+      } catch {
+        showToast('Pop-up blocked — printing directly via browser print dialog.', 'info');
+        triggerSafePrint('modal');
+      }
     });
   }
 
@@ -1109,7 +1135,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
         </div>
         <div class="form-group">
           <label class="form-label">Order Date</label>
-          <input class="form-input" type="date" name="orderDate" value="${escapeHtml(formatDateForInput(order?.orderDate) || new Date().toISOString().split('T')[0])}" />
+          <input class="form-input" type="date" name="orderDate" value="${escapeHtml(formatDateForInput(order?.orderDate) || getLocalDateString())}" />
         </div>
         <div class="form-group full-width" style="position:relative;">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
@@ -1329,11 +1355,12 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
       }
     });
 
+    const modalSignal = createModalAbortSignal();
     document.addEventListener('click', (e) => {
       if (!e.target.closest('.form-group.full-width')) {
         catalogDropdown.classList.add('hidden');
       }
-    });
+    }, { signal: modalSignal });
   }
 
   // Invoice mapping buttons in modal
@@ -1341,16 +1368,16 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
     const invId = normalizeId(e.currentTarget.dataset.invoiceId);
     const inv = allInvoices.find(i => idsEqual(i.id, invId));
     if (inv) {
-      overlay.classList.add('hidden');
+      closeModalOverlay();
       await navigate('invoices');
       showInvoicePreview(inv);
     }
   });
 
   // Close handlers
-  document.getElementById('modal-close').onclick = () => overlay.classList.add('hidden');
-  document.getElementById('modal-cancel').onclick = () => overlay.classList.add('hidden');
-  overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
+  document.getElementById('modal-close').onclick = () => closeModalOverlay();
+  document.getElementById('modal-cancel').onclick = () => closeModalOverlay();
+  overlay.onclick = (e) => { if (e.target === overlay) closeModalOverlay(); };
 
   // Save handler
   document.getElementById('modal-save').onclick = async () => {
@@ -1424,7 +1451,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
         }
       }
 
-      overlay.classList.add('hidden');
+      closeModalOverlay();
       await loadMaterialOrders();
       renderMaterialStats();
       updateBadges();
@@ -1437,7 +1464,10 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
 async function updateBadges() {
   const orders = await getAll('materialOrders');
   const badge = document.getElementById('badge-materials');
+  const bottomBadge = document.getElementById('bottom-badge-materials');
   if (badge) badge.textContent = orders.length;
+  if (bottomBadge) bottomBadge.textContent = orders.length;
+  window.dispatchEvent(new CustomEvent('pm-badges-dirty'));
 }
 
 /**
@@ -1463,7 +1493,7 @@ export async function openCreateLotModal(orderIds = []) {
     getAll('projectOrders')
   ]);
 
-  const selectedOrders = orderIds.map(id => allMaterials.find(m => m.id === id)).filter(Boolean);
+  const selectedOrders = orderIds.map(id => allMaterials.find(m => idsEqual(m.id, id))).filter(Boolean);
 
   // Auto-calculate next LOT number (e.g. LOT-08)
   let nextLotNum = 1;
@@ -1489,7 +1519,7 @@ export async function openCreateLotModal(orderIds = []) {
         </div>
         <div class="form-group">
           <label class="form-label">Delivery Date</label>
-          <input class="form-input" type="date" name="date" value="${new Date().toISOString().split('T')[0]}" required />
+          <input class="form-input" type="date" name="date" value="${getLocalDateString()}" required />
         </div>
         <div class="form-group">
           <label class="form-label">Wholesaler</label>
@@ -1580,6 +1610,7 @@ export async function openCreateLotModal(orderIds = []) {
       // Refresh data
       await loadMaterialOrders();
       renderMaterialStats();
+      await updateBadges();
 
       // Open multi-page PDF modal immediately!
       setTimeout(() => {
@@ -1651,6 +1682,7 @@ function openAssignExistingLotModal(orderIds, existingBatches) {
     updateBatchBar();
     await loadMaterialOrders();
     renderMaterialStats();
+    await updateBadges();
     openLotPdfModal(chosenLot);
   };
 }
@@ -1724,7 +1756,7 @@ export async function openLotPdfModal(lotId) {
       </div>
     </div>
 
-    <div class="modal-body" style="padding: 20px; max-height: 80vh; overflow-y: auto;">
+    <div class="modal-body lot-modal-scroll" style="padding: 20px; max-height: 80vh; overflow-y: auto;">
       
       <div class="lot-pdf-toolbar no-print" style="background:var(--bg-tertiary); border:1px solid var(--border-primary); padding:12px 16px; border-radius:var(--radius-md); margin-bottom:16px; display:flex; justify-content:space-between; align-items:center;">
         <div style="font-size:0.85rem; color:var(--text-secondary);">
@@ -1934,8 +1966,8 @@ export async function openLotPdfModal(lotId) {
 
   overlay.classList.remove('hidden');
 
-  // Print handlers
-  const doPrint = () => { window.print(); };
+  // Print handlers (multi-page LOT packet printed cleanly in modal print mode)
+  const doPrint = () => { triggerSafePrint('modal'); };
   document.getElementById('btn-print-lot-pages')?.addEventListener('click', doPrint);
   document.getElementById('btn-print-lot-pages-bottom')?.addEventListener('click', doPrint);
 

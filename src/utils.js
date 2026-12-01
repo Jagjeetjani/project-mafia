@@ -91,11 +91,37 @@ export function formatCurrencyCompact(amount) {
   return '₹' + num.toFixed(0);
 }
 
-// Format date
+// Return local YYYY-MM-DD calendar date without UTC timezone shift around midnight
+export function getLocalDateString(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  if (isNaN(d.getTime())) return '';
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function parseDateValueLocal(dateStr) {
+  if (!dateStr) return null;
+  if (dateStr instanceof Date) return isNaN(dateStr.getTime()) ? null : dateStr;
+  const s = String(dateStr).trim();
+  const ymd = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (ymd) {
+    return new Date(Number(ymd[1]), Number(ymd[2]) - 1, Number(ymd[3]));
+  }
+  const dmy = /^(\d{2})[-/](\d{2})[-/](\d{4})$/.exec(s);
+  if (dmy) {
+    return new Date(Number(dmy[3]), Number(dmy[2]) - 1, Number(dmy[1]));
+  }
+  const parsed = new Date(s);
+  return isNaN(parsed.getTime()) ? null : parsed;
+}
+
+// Format date safely without shifting YYYY-MM-DD backward in negative/positive UTC offsets
 export function formatDate(dateStr) {
   if (!dateStr) return '—';
-  const date = new Date(dateStr);
-  if (isNaN(date.getTime())) return dateStr;
+  const date = parseDateValueLocal(dateStr);
+  if (!date) return String(dateStr);
   return date.toLocaleDateString('en-IN', {
     day: '2-digit',
     month: 'short',
@@ -103,16 +129,16 @@ export function formatDate(dateStr) {
   });
 }
 
-// Format date for input
+// Format date for <input type="date"> preserving local calendar day
 export function formatDateForInput(dateStr) {
   if (!dateStr) return '';
-  const date = new Date(dateStr);
-  if (isNaN(date.getTime())) {
-    // Try parsing DD-MM-YYYY or YYYY-MM-DD
-    if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
-    return '';
-  }
-  return date.toISOString().split('T')[0];
+  const s = String(dateStr).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const dmy = /^(\d{2})[-/](\d{2})[-/](\d{4})$/.exec(s);
+  if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+  const date = new Date(s);
+  if (isNaN(date.getTime())) return '';
+  return getLocalDateString(date);
 }
 
 // Get relative time
@@ -132,16 +158,19 @@ export function timeAgo(dateStr) {
   return formatDate(dateStr);
 }
 
-// Normalize status string
+// Normalize status string across Project, Material, Creative Assignment, and Task workflows
 export function normalizeStatus(status) {
   if (!status) return 'pending';
-  const s = status.toLowerCase().trim();
+  const s = String(status).toLowerCase().trim();
   if (s.includes('deliver')) return 'delivered';
   if (s.includes('complet')) return 'completed';
+  if (s === 'in_progress' || s === 'in-progress' || s.includes('writing') || s.includes('design')) return 'in-progress';
+  if (s.includes('print') || s.includes('bind')) return 'printing';
+  if (s.includes('review')) return 'review';
   if (s.includes('assembl')) return 'in-assembly';
   if (s.includes('wait')) return 'waiting';
   if (s.includes('pend')) return 'pending';
-  return s;
+  return s.replace(/[\s_]+/g, '-');
 }
 
 // Clean customer name from legacy spreadsheet deduplication suffixes (e.g. "Aryaman 2" -> "Aryaman")
@@ -156,24 +185,114 @@ export function cleanCustomerName(name) {
   return trimmed.replace(/\s+\d+$|\s+[A-Za-z]$/, '').trim();
 }
 
-// Sanitize phone number for direct WhatsApp links (e.g. +91 98882 84126 -> 919888284126)
+// Sanitize phone number for direct WhatsApp E.164 links (strip leading trunk 0 / 00, handle +91/91, keep valid non-IN international numbers)
 export function sanitizePhoneForWhatsApp(phone) {
   if (!phone) return '';
-  const digits = String(phone).replace(/\D/g, '');
-  if (digits.length === 10) return '91' + digits;
-  if (digits.length === 12 && digits.startsWith('91')) return digits;
-  return digits;
+  const raw = String(phone).trim();
+  let digits = raw.replace(/\D/g, '');
+  if (!digits) return '';
+
+  // Convert IDD 00 prefix (e.g. 00919888284126 -> 919888284126)
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+
+  // Handle +91 098882 84126 (13 digits starting with 910)
+  if (digits.length === 13 && digits.startsWith('910')) {
+    digits = '91' + digits.slice(3);
+  }
+
+  // Handle trunk-zero local mobile 09888284126 (11 digits starting with 0)
+  if (digits.length === 11 && digits.startsWith('0')) {
+    digits = '91' + digits.slice(1);
+  }
+
+  // Standard 10-digit Indian mobile/landline without country code
+  if (digits.length === 10) {
+    return '91' + digits;
+  }
+
+  // Valid 12-digit India E.164 (91 + 10 digits)
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return digits;
+  }
+
+  // Fallback for valid international E.164 numbers (7..15 digits) without leading zeros
+  digits = digits.replace(/^0+/, '');
+  return digits.length >= 7 && digits.length <= 15 ? digits : '';
 }
 
-// Calculate payment aging (>7 days warning, >14 days critical)
+// Safe Catalog Component Matcher (exact normalized match + verified unambiguous aliases, never blind substrings)
+const CATALOG_ALIAS_MAP = {
+  'arduino uno 328 smd': 'arduino uno smd board',
+  'hc-sr04 ultrasonic distance sensor': 'hc-sr04 ultrasonic',
+  'towerpro sg90 9g servo motor': 'servo motor sg90 180 degree',
+  'jumper cable 1m-1m (pack)': 'jumper cable 1m-1m',
+  'jumper cable 1m-1f (pack)': 'jumper cable 1m-1f',
+  'jumper cable 1f-1f (pack)': 'jumper cable 1f-1f',
+  'capacitive / soil moisture sensor': 'capacitive soil moisture',
+  '9v battery hw': '9v battery',
+  'battery snapper with dc jack': 'uno 9v dc cable',
+  'usb ab cable 0.5m': 'usb a-b cable 12 inch',
+  'led 05mm white/blue': 'led 5mm white/blue',
+  '12v dc fan': '80x25 12v cooling fan',
+  '12v 2a power adapter': '12v 2a smps adapter',
+  'pir sensor sr501': 'pir sr501',
+  'speaker 2.5 inch / amplifier': 'speaker 2.5 inch',
+  'hall effect magnetic sensor module': 'hall sensor 3pin',
+  'ldr 05mm / ldr module': 'ldr 05mm',
+  '0.1uf ceramic capacitor': '0.1/100kpf disc capacitor',
+  '1000uf capacitor': '1000/25',
+  'ab cable': 'usb a-b cable 12 inch',
+  'ultrasonic sensor': 'hc-sr04 ultrasonic',
+  'servo': 'servo motor sg90 180 degree',
+  'arduino uno': 'arduino uno smd board'
+};
+
+function normalizeCatalogKey(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/×/g, 'x')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function findCatalogMatch(rawName, catalog = []) {
+  if (!rawName || !Array.isArray(catalog) || catalog.length === 0) return null;
+  const norm = normalizeCatalogKey(rawName);
+  if (!norm) return null;
+
+  // 1. Exact normalized match
+  let match = catalog.find(c => normalizeCatalogKey(c.name) === norm);
+  if (match) return match;
+
+  // 2. Strip packaging suffixes like (pack), (set) safely
+  const stripped = norm.replace(/\s*\((?:pack|set|pcs?|pair)\)\s*$/i, '').trim();
+  if (stripped && stripped !== norm) {
+    match = catalog.find(c => normalizeCatalogKey(c.name) === stripped);
+    if (match) return match;
+  }
+
+  // 3. Curated alias lookup (verified against catalog.json to guarantee zero wrong price matches)
+  const aliased = CATALOG_ALIAS_MAP[norm] || CATALOG_ALIAS_MAP[stripped];
+  if (aliased) {
+    match = catalog.find(c => normalizeCatalogKey(c.name) === aliased);
+    if (match) return match;
+  }
+
+  return null;
+}
+
+// Calculate payment aging (>7 days warning, >14 days critical) using local calendar dates
 export function getPaymentAging(order) {
   const pending = parseFloat(order.pending !== undefined ? order.pending : order.balance) || 0;
   if (pending <= 0) return null;
   const dateStr = order.orderDate || order.createdAt;
   if (!dateStr) return null;
-  const orderTime = new Date(dateStr).getTime();
-  if (isNaN(orderTime)) return null;
-  const diffDays = Math.floor((Date.now() - orderTime) / (1000 * 60 * 60 * 24));
+  const orderDate = parseDateValueLocal(dateStr);
+  if (!orderDate) return null;
+  const today = parseDateValueLocal(getLocalDateString());
+  const diffDays = Math.floor((today.getTime() - orderDate.getTime()) / (1000 * 60 * 60 * 24));
   if (diffDays >= 14) return { days: diffDays, level: 'critical', label: `>${diffDays}d Overdue` };
   if (diffDays >= 7) return { days: diffDays, level: 'warning', label: `>${diffDays}d Due` };
   return null;
@@ -186,6 +305,10 @@ export function getStatusLabel(status) {
     'delivered': 'Delivered',
     'completed': 'Completed',
     'in-assembly': 'In Assembly',
+    'in-progress': 'Writing / Designing',
+    'in_progress': 'Writing / Designing',
+    'printing': 'Printing / Binding',
+    'review': 'Ready for Review',
     'waiting': 'Waiting for Material',
     'pending': 'Pending',
   };
@@ -202,48 +325,77 @@ export function generateInvoiceNumber() {
   return `${prefix}-${year}${month}-${random}`;
 }
 
-// Parse CSV text into array of objects
+// Parse RFC-4180 CSV text into array of objects (supports multiline quoted fields, escaped quotes "", CRLF/LF, BOM, Unicode)
 export function parseCSV(text) {
-  const lines = text.split('\n').filter(l => l.trim());
-  if (lines.length < 2) return [];
+  if (!text || typeof text !== 'string') return [];
+  const cleanText = text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
 
-  // Parse header
-  const headers = parseCSVLine(lines[0]);
+  const rows = [];
+  let currentRow = [];
+  let currentField = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < cleanText.length; i++) {
+    const char = cleanText[i];
+    const next = cleanText[i + 1];
+
+    if (inQuotes) {
+      if (char === '"') {
+        if (next === '"') {
+          currentField += '"';
+          i++; // Skip escaped quote
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        currentField += char;
+      }
+    } else {
+      if (char === '"' && currentField === '') {
+        inQuotes = true;
+      } else if (char === ',') {
+        currentRow.push(currentField);
+        currentField = '';
+      } else if (char === '\r' && next === '\n') {
+        currentRow.push(currentField);
+        rows.push(currentRow);
+        currentRow = [];
+        currentField = '';
+        i++;
+      } else if (char === '\n' || char === '\r') {
+        currentRow.push(currentField);
+        rows.push(currentRow);
+        currentRow = [];
+        currentField = '';
+      } else {
+        currentField += char;
+      }
+    }
+  }
+
+  if (currentField.length > 0 || currentRow.length > 0) {
+    currentRow.push(currentField);
+    rows.push(currentRow);
+  }
+
+  // Filter blank separator rows while keeping real data rows (including rows where some columns are empty)
+  const nonEmptyRows = rows.filter(r => r.some(cell => String(cell).trim() !== ''));
+  if (nonEmptyRows.length < 2) return [];
+
+  const headers = nonEmptyRows[0].map(h => String(h).trim());
   const data = [];
 
-  for (let i = 1; i < lines.length; i++) {
-    const values = parseCSVLine(lines[i]);
-    if (values.length === 0) continue;
-
+  for (let r = 1; r < nonEmptyRows.length; r++) {
+    const values = nonEmptyRows[r];
     const row = {};
     headers.forEach((header, idx) => {
-      row[header.trim()] = (values[idx] || '').trim();
+      if (!header) return;
+      row[header] = (values[idx] !== undefined ? String(values[idx]) : '').trim();
     });
     data.push(row);
   }
 
   return data;
-}
-
-// Parse a single CSV line (handles quoted values)
-function parseCSVLine(line) {
-  const result = [];
-  let current = '';
-  let inQuotes = false;
-
-  for (let i = 0; i < line.length; i++) {
-    const char = line[i];
-    if (char === '"') {
-      inQuotes = !inQuotes;
-    } else if (char === ',' && !inQuotes) {
-      result.push(current);
-      current = '';
-    } else {
-      current += char;
-    }
-  }
-  result.push(current);
-  return result;
 }
 
 // Convert array of objects to CSV
@@ -416,4 +568,210 @@ export function showConfirm(title, message) {
       if (e.target === overlay) cleanup(false);
     };
   });
+}
+
+// Single-input secondary modal (non-blocking replacement for window.prompt; stacks safely over existing modals)
+export function showPrompt({
+  title = 'Enter Details',
+  label = 'Value',
+  placeholder = '',
+  defaultValue = '',
+  inputType = 'text',
+  confirmText = 'Confirm'
+} = {}) {
+  return new Promise((resolve) => {
+    if (typeof document === 'undefined') {
+      resolve(null);
+      return;
+    }
+
+    document.getElementById('submodal-overlay')?.remove();
+    const subOverlay = document.createElement('div');
+    subOverlay.id = 'submodal-overlay';
+    subOverlay.className = 'modal-overlay';
+    subOverlay.style.zIndex = '10050';
+
+    const controller = new AbortController();
+    subOverlay.innerHTML = `
+      <div class="modal-container" style="max-width:460px;">
+        <div class="modal-header no-print">
+          <h2>${escapeHtml(title)}</h2>
+          <button class="modal-close" id="prompt-cancel-x" type="button">
+            <span class="material-icons-round">close</span>
+          </button>
+        </div>
+        <form id="prompt-modal-form">
+          <div class="modal-body">
+            <div class="form-group full-width">
+              <label class="form-label">${escapeHtml(label)}</label>
+              <input class="form-input" type="${escapeHtml(inputType)}" id="prompt-modal-input" value="${escapeHtml(defaultValue)}" placeholder="${escapeHtml(placeholder)}" autofocus />
+            </div>
+          </div>
+          <div class="modal-footer no-print">
+            <button type="button" class="btn-secondary" id="prompt-cancel">Cancel</button>
+            <button type="submit" class="btn-primary" id="prompt-ok">${escapeHtml(confirmText)}</button>
+          </div>
+        </form>
+      </div>
+    `;
+
+    document.body.appendChild(subOverlay);
+    const inputEl = subOverlay.querySelector('#prompt-modal-input');
+    setTimeout(() => inputEl?.focus(), 0);
+
+    const finish = (val) => {
+      controller.abort();
+      subOverlay.remove();
+      resolve(val);
+    };
+
+    subOverlay.querySelector('#prompt-cancel-x').onclick = () => finish(null);
+    subOverlay.querySelector('#prompt-cancel').onclick = () => finish(null);
+    subOverlay.onclick = (e) => {
+      if (e.target === subOverlay) finish(null);
+    };
+    subOverlay.querySelector('#prompt-modal-form').onsubmit = (e) => {
+      e.preventDefault();
+      const val = inputEl?.value?.trim() || '';
+      finish(val || null);
+    };
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        finish(null);
+      }
+    }, { signal: controller.signal });
+  });
+}
+
+// Multi-field secondary input modal (non-blocking replacement for stacked prompts; stacks safely over existing modals)
+export function showMultiInputModal({
+  title = 'Enter Details',
+  fields = [],
+  confirmText = 'Add'
+} = {}) {
+  return new Promise((resolve) => {
+    if (typeof document === 'undefined') {
+      resolve(null);
+      return;
+    }
+
+    document.getElementById('submodal-overlay')?.remove();
+    const subOverlay = document.createElement('div');
+    subOverlay.id = 'submodal-overlay';
+    subOverlay.className = 'modal-overlay';
+    subOverlay.style.zIndex = '10050';
+
+    const controller = new AbortController();
+    subOverlay.innerHTML = `
+      <div class="modal-container" style="max-width:480px;">
+        <div class="modal-header no-print">
+          <h2>${escapeHtml(title)}</h2>
+          <button class="modal-close" id="multi-prompt-cancel-x" type="button">
+            <span class="material-icons-round">close</span>
+          </button>
+        </div>
+        <form id="multi-prompt-form">
+          <div class="modal-body">
+            <div class="form-grid">
+              ${fields.map((f, idx) => `
+                <div class="form-group ${f.fullWidth ? 'full-width' : ''}">
+                  <label class="form-label">${escapeHtml(f.label)}${f.required ? ' *' : ''}</label>
+                  <input
+                    class="form-input"
+                    name="${escapeHtml(f.name)}"
+                    type="${escapeHtml(f.type || 'text')}"
+                    ${f.step ? `step="${escapeHtml(f.step)}"` : ''}
+                    value="${escapeHtml(f.defaultValue ?? '')}"
+                    placeholder="${escapeHtml(f.placeholder || '')}"
+                    ${f.required ? 'required' : ''}
+                    ${idx === 0 ? 'autofocus' : ''}
+                  />
+                </div>
+              `).join('')}
+            </div>
+          </div>
+          <div class="modal-footer no-print">
+            <button type="button" class="btn-secondary" id="multi-prompt-cancel">Cancel</button>
+            <button type="submit" class="btn-primary" id="multi-prompt-ok">${escapeHtml(confirmText)}</button>
+          </div>
+        </form>
+      </div>
+    `;
+
+    document.body.appendChild(subOverlay);
+    const firstInput = subOverlay.querySelector('input');
+    setTimeout(() => firstInput?.focus(), 0);
+
+    const finish = (val) => {
+      controller.abort();
+      subOverlay.remove();
+      resolve(val);
+    };
+
+    subOverlay.querySelector('#multi-prompt-cancel-x').onclick = () => finish(null);
+    subOverlay.querySelector('#multi-prompt-cancel').onclick = () => finish(null);
+    subOverlay.onclick = (e) => {
+      if (e.target === subOverlay) finish(null);
+    };
+    subOverlay.querySelector('#multi-prompt-form').onsubmit = (e) => {
+      e.preventDefault();
+      const formData = new FormData(e.target);
+      finish(Object.fromEntries(formData));
+    };
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        finish(null);
+      }
+    }, { signal: controller.signal });
+  });
+}
+
+// One-time DOM event binding guard for idempotent page init across sync refreshes
+export function isAlreadyBound(el, key = 'eventsBound') {
+  if (!el) return true;
+  if (el.dataset[key] === '1') return true;
+  el.dataset[key] = '1';
+  return false;
+}
+
+// Track active modal document-level listeners so repeated opens/closes never leak
+let activeModalAbortController = null;
+
+export function createModalAbortSignal() {
+  if (activeModalAbortController) {
+    activeModalAbortController.abort();
+  }
+  activeModalAbortController = new AbortController();
+  return activeModalAbortController.signal;
+}
+
+export function closeModalOverlay() {
+  if (activeModalAbortController) {
+    activeModalAbortController.abort();
+    activeModalAbortController = null;
+  }
+  if (typeof document !== 'undefined') {
+    const overlay = document.getElementById('modal-overlay');
+    if (overlay) overlay.classList.add('hidden');
+  }
+}
+
+// Print helper handling modal vs page isolation and afterprint cleanup
+export function triggerSafePrint(mode = 'page') {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  document.body.classList.remove('printing-modal', 'printing-page');
+  const cls = mode === 'modal' ? 'printing-modal' : 'printing-page';
+  document.body.classList.add(cls);
+
+  const cleanup = () => {
+    document.body.classList.remove('printing-modal', 'printing-page');
+  };
+
+  window.addEventListener('afterprint', cleanup, { once: true });
+  setTimeout(cleanup, 1000);
+  if (typeof window.print === 'function') {
+    window.print();
+  }
 }
