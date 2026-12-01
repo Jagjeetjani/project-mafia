@@ -12,7 +12,6 @@ import {
   isAlreadyBound, createModalAbortSignal, closeModalOverlay, getLocalDateString, findCatalogMatch, showMultiInputModal
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
-import { PAYMENT_QR_IMAGE } from '../assets/paymentQr.js';
 import { navigate } from '../main.js';
 
 /**
@@ -47,7 +46,7 @@ export function parseComponentsFromText(text, catalog = []) {
 }
 
 let invoices = [];
-let currentFilter = {
+const currentFilter = {
   search: '',
   type: '',
   status: ''
@@ -187,7 +186,7 @@ async function loadInvoices() {
     return matchSearch && matchType && matchStatus;
   });
 
-  invoices.sort((a, b) => new Date(b.metadata?.invoice_date || b.date || b.createdAt || 0) - new Date(a.metadata?.invoice_date || a.date || a.createdAt || 0));
+  invoices.sort((a, b) => new Date(b.metadata?.invoice_date || b.date || b.createdAt || 0).getTime() - new Date(a.metadata?.invoice_date || a.date || a.createdAt || 0).getTime());
   renderInvoiceTable();
 }
 
@@ -527,14 +526,15 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   const isEdit = !!existingInvoice;
 
   // Load project orders and catalog
-  let [projectOrders, materialOrders, catalog] = await Promise.all([
+  const [projectOrders, initialMaterialOrders, catalog] = await Promise.all([
     getAll('projectOrders'),
     getAll('materialOrders'),
     getCatalog()
   ]);
+  let materialOrders = initialMaterialOrders;
 
-  let currentMappedComponentOrderId = existingInvoice?.mappedComponentOrderId || 
-    existingInvoice?.metadata?.component_order_id || 
+  let currentMappedComponentOrderId = existingInvoice?.mappedComponentOrderId ||
+    existingInvoice?.metadata?.component_order_id ||
     (preselectedOrder?.type === 'material' ? preselectedOrder.id : null) || null;
 
   // Extract initial state
@@ -548,7 +548,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     }
   }
 
-  let currentDelivery = {
+  const currentDelivery = {
     deliveryService: existingInvoice?.delivery?.deliveryService || "Direct Handover / Self Pickup",
     paidDeliveryFee: existingInvoice?.delivery?.paidDeliveryFee || 0,
     packagingMisc: existingInvoice?.delivery?.packagingMisc || 0,
@@ -558,7 +558,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
 
   const preOrderObj = currentMappedComponentOrderId ? materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId)) : null;
 
-  let currentMeta = {
+  const currentMeta = {
     customer_name: existingInvoice?.metadata?.customer_name || existingInvoice?.customerName || preOrderObj?.customerName || "",
     phone: existingInvoice?.metadata?.phone || existingInvoice?.customerPhone || preOrderObj?.contactNo || "",
     delivery_address: existingInvoice?.metadata?.delivery_address || existingInvoice?.customerAddress || "",
@@ -607,12 +607,12 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
           <select class="form-select" id="inv-map-component-order" style="font-size:0.85rem;">
             <option value="">— Select a Component Order to Map & Auto-Fill —</option>
             ${materialOrders.map(m => {
-              const isSelected = idsEqual(currentMappedComponentOrderId, m.id);
-              const cleanItem = (m.materialItem || 'Components').replace(/[\r\n]+/g, ' ').substring(0, 42);
-              return `<option value="${escapeHtml(m.id)}" ${isSelected ? 'selected' : ''}>
+    const isSelected = idsEqual(currentMappedComponentOrderId, m.id);
+    const cleanItem = (m.materialItem || 'Components').replace(/[\r\n]+/g, ' ').substring(0, 42);
+    return `<option value="${escapeHtml(m.id)}" ${isSelected ? 'selected' : ''}>
                 #${escapeHtml(getDisplayId(m))} • ${escapeHtml(m.customerName || 'Customer')} — ${escapeHtml(cleanItem)} (${escapeHtml(formatCurrency(m.totalPrice || 0))})
               </option>`;
-            }).join('')}
+  }).join('')}
           </select>
 
           <button type="button" class="btn-secondary btn-sm" id="btn-unlink-component-order" title="Unlink Component Order" style="${currentMappedComponentOrderId ? 'display:flex;' : 'display:none;'} align-items:center; gap:4px; padding:6px 12px; font-size:0.8rem;">
@@ -1147,7 +1147,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
 
     const newOrderId = await add('materialOrders', newOrder);
     currentMappedComponentOrderId = newOrderId;
-    
+
     if (mapSelect) {
       const opt = document.createElement('option');
       opt.value = newOrderId;
@@ -1566,7 +1566,7 @@ function renderCustomerTaxInvoice(container, invoice) {
   const cust = invoice.customer || {};
   const items = invoice.items || [];
   const words = numberToWords(cust.grand_total || 0);
-  const safeQrSrc = sanitizeUrl(PAYMENT_QR_IMAGE, { allowDataImage: true, allowRelative: true });
+  const safeQrSrc = sanitizeUrl('./payment-qr.jpg', { allowRelative: true });
 
   container.innerHTML = `
     <div class="invoice-preview-card" id="printable-customer-invoice">
@@ -1629,13 +1629,13 @@ function renderCustomerTaxInvoice(container, invoice) {
         </thead>
         <tbody>
           ${items.map((item, idx) => {
-            const excl = parseFloat(item.unit_price_excl_tax) || 0;
-            const gstRate = item.gst_rate !== undefined && item.gst_rate !== null ? (parseFloat(item.gst_rate) || 0) : 0.18;
-            const normRate = gstRate > 1 ? gstRate / 100 : gstRate;
-            const qty = parseFloat(item.quantity) || 1;
-            const incl = item.unit_price_incl_gst !== undefined ? (parseFloat(item.unit_price_incl_gst) || 0) : excl * (1 + normRate);
-            const lineTotal = item.line_total !== undefined ? (parseFloat(item.line_total) || 0) : incl * qty;
-            return `
+    const excl = parseFloat(item.unit_price_excl_tax) || 0;
+    const gstRate = item.gst_rate !== undefined && item.gst_rate !== null ? (parseFloat(item.gst_rate) || 0) : 0.18;
+    const normRate = gstRate > 1 ? gstRate / 100 : gstRate;
+    const qty = parseFloat(item.quantity) || 1;
+    const incl = item.unit_price_incl_gst !== undefined ? (parseFloat(item.unit_price_incl_gst) || 0) : excl * (1 + normRate);
+    const lineTotal = item.line_total !== undefined ? (parseFloat(item.line_total) || 0) : incl * qty;
+    return `
             <tr style="border-bottom:1px solid #e2e8f0; background:${idx % 2 === 0 ? '#fff' : '#f8fafc'};">
               <td style="padding:8px 6px; text-align:center; color:#64748b;">${idx + 1}</td>
               <td style="padding:8px 10px; font-weight:600; color:#0f172a;">${escapeHtml(item.name)}</td>
@@ -1646,7 +1646,7 @@ function renderCustomerTaxInvoice(container, invoice) {
               <td style="padding:8px 10px; text-align:right; font-family:monospace; font-weight:700; color:#0f172a;">₹${lineTotal.toFixed(2)}</td>
             </tr>
           `;
-          }).join('')}
+  }).join('')}
         </tbody>
       </table>
 
@@ -1782,13 +1782,13 @@ function renderInternalProfitReport(container, invoice) {
         </thead>
         <tbody>
           ${items.map((item, idx) => {
-            const qty = parseFloat(item.quantity) || 1;
-            const wUnit = parseFloat(item.wholesale_unit_cost) || 0;
-            const wTotal = item.wholesale_total !== undefined ? (parseFloat(item.wholesale_total) || 0) : wUnit * qty;
-            const lineTotal = item.line_total !== undefined ? (parseFloat(item.line_total) || 0) : ((parseFloat(item.unit_price_excl_tax) || 0) * qty);
-            const grossProfit = item.gross_profit !== undefined ? (parseFloat(item.gross_profit) || 0) : (lineTotal - wTotal);
-            const netMarginPct = item.net_margin_pct !== undefined ? (parseFloat(item.net_margin_pct) || 0) : (wTotal > 0 ? (grossProfit / wTotal) * 100 : 0);
-            return `
+    const qty = parseFloat(item.quantity) || 1;
+    const wUnit = parseFloat(item.wholesale_unit_cost) || 0;
+    const wTotal = item.wholesale_total !== undefined ? (parseFloat(item.wholesale_total) || 0) : wUnit * qty;
+    const lineTotal = item.line_total !== undefined ? (parseFloat(item.line_total) || 0) : ((parseFloat(item.unit_price_excl_tax) || 0) * qty);
+    const grossProfit = item.gross_profit !== undefined ? (parseFloat(item.gross_profit) || 0) : (lineTotal - wTotal);
+    const netMarginPct = item.net_margin_pct !== undefined ? (parseFloat(item.net_margin_pct) || 0) : (wTotal > 0 ? (grossProfit / wTotal) * 100 : 0);
+    return `
             <tr style="border-bottom:1px solid #fef3c7; background:${idx % 2 === 0 ? '#fff' : '#fffdf5'};">
               <td style="padding:6px; text-align:center; color:#92400e;">${idx + 1}</td>
               <td style="padding:6px; font-weight:600;">${escapeHtml(item.name)}</td>
@@ -1804,7 +1804,7 @@ function renderInternalProfitReport(container, invoice) {
               </td>
             </tr>
           `;
-          }).join('')}
+  }).join('')}
         </tbody>
       </table>
 

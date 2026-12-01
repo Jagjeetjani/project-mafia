@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Import / Export Page — CSV Import and JSON Cloud Backup / Restore
  * Directly connected to Firebase Cloud
@@ -144,7 +145,8 @@ function bindImportExportEvents() {
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
       document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
       btn.classList.add('active');
-      document.getElementById(`tab-${btn.dataset.tab}`)?.classList.add('active');
+      const tab = btn instanceof HTMLElement ? btn.dataset.tab : '';
+      document.getElementById(`tab-${tab}`)?.classList.add('active');
     });
   });
 
@@ -163,15 +165,18 @@ function bindImportExportEvents() {
 
   // File handlers
   document.getElementById('file-project-csv')?.addEventListener('change', (e) => {
-    handleCSVFile(e.target.files[0], 'projectOrders');
+    const input = /** @type {HTMLInputElement | null} */ (e.target);
+    handleCSVFile(input?.files?.[0], 'projectOrders');
   });
 
   document.getElementById('file-material-csv')?.addEventListener('change', (e) => {
-    handleCSVFile(e.target.files[0], 'materialOrders');
+    const input = /** @type {HTMLInputElement | null} */ (e.target);
+    handleCSVFile(input?.files?.[0], 'materialOrders');
   });
 
   document.getElementById('file-json-backup')?.addEventListener('change', (e) => {
-    handleJSONFile(e.target.files[0]);
+    const input = /** @type {HTMLInputElement | null} */ (e.target);
+    handleJSONFile(input?.files?.[0]);
   });
 
   // Export triggers
@@ -230,7 +235,8 @@ function handleCSVFile(file, type) {
       pendingImportType = type;
       showImportPreview(pendingImportData, type);
     } catch (err) {
-      showToast('Failed to parse CSV: ' + err.message, 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to parse CSV: ' + msg, 'error');
     }
   };
   reader.readAsText(file);
@@ -242,7 +248,7 @@ function handleJSONFile(file) {
   const reader = new FileReader();
   reader.onload = async (e) => {
     try {
-      const jsonData = JSON.parse(e.target.result);
+      const jsonData = JSON.parse(String(e.target?.result || '{}'));
       if (!jsonData.data) {
         showToast('Invalid backup file format', 'error');
         return;
@@ -259,14 +265,15 @@ function handleJSONFile(file) {
         showToast(`Successfully imported ${total} records into Firebase Cloud!`, 'success');
       }
     } catch (err) {
-      showToast('Failed to parse JSON backup: ' + err.message, 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to parse JSON backup: ' + msg, 'error');
     }
   };
   reader.readAsText(file);
 }
 
 function mapProjectCSVData(rows) {
-  return rows.map((row, index) => {
+  return rows.map((row) => {
     const payment = parseCurrency(row['PAYMENT'] || row['payment'] || '0');
     const received = parseCurrency(row['RECEIVED'] || row['received'] || '0');
     const pending = parseCurrency(row['PENDING'] || row['pending'] || '0');
@@ -333,12 +340,9 @@ function showImportPreview(data, type) {
 
   countEl.textContent = `${data.length} valid rows found`;
 
-  let headers = [];
-  if (type === 'projectOrders') {
-    headers = ['Name', 'Project', 'Payment', 'Received', 'Order Date', 'Status'];
-  } else {
-    headers = ['Customer', 'Type', 'Item', 'Qty', 'Total', 'Status'];
-  }
+  const headers = type === 'projectOrders'
+    ? ['Name', 'Project', 'Payment', 'Received', 'Order Date', 'Status']
+    : ['Customer', 'Type', 'Item', 'Qty', 'Total', 'Status'];
 
   let html = `
     <table class="data-table">
@@ -394,7 +398,8 @@ async function confirmImport() {
     pendingImportData = null;
     pendingImportType = '';
   } catch (err) {
-    showToast('Import failed: ' + err.message, 'error');
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast('Import failed: ' + msg, 'error');
   }
 }
 

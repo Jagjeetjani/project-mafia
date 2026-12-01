@@ -2,10 +2,9 @@
  * Porter Delivery Batches & Allocation Page
  * Matches user's exact spreadsheet for batching wholesaler deliveries & dynamic per-order cost division
  */
-import { getPorterBatches, getAll, count, add, update, remove, restoreFromTrash, syncPorterBatchAllocation } from '../db.js';
+import { getPorterBatches, add, update, remove, restoreFromTrash, syncPorterBatchAllocation, count } from '../db.js';
 import { formatCurrency, formatDate, showToast, showConfirm, showUndoToast, formatDateForInput, escapeHtml, normalizeId, idsEqual, isAlreadyBound, getLocalDateString } from '../utils.js';
 import { isAdmin } from '../auth.js';
-import { openLotPdfModal } from './materials.js';
 
 let currentBatches = [];
 let searchQuery = '';
@@ -221,24 +220,30 @@ function bindBatchEvents() {
   });
 
   document.getElementById('batch-search')?.addEventListener('input', (e) => {
-    searchQuery = e.target.value.trim().toLowerCase();
+    const input = /** @type {HTMLInputElement | null} */ (e.target);
+    searchQuery = (input?.value || '').trim().toLowerCase();
     loadBatches();
   });
 
   document.getElementById('batch-status-filter')?.addEventListener('change', (e) => {
-    statusFilter = e.target.value;
+    const select = /** @type {HTMLSelectElement | null} */ (e.target);
+    statusFilter = select?.value || '';
     loadBatches();
   });
 
   document.getElementById('batches-tbody')?.addEventListener('click', async (e) => {
-    const printBtn = e.target.closest('.btn-print-lot-packet');
-    const syncBtn = e.target.closest('.btn-sync-batch');
-    const editBtn = e.target.closest('.btn-edit-batch');
-    const deleteBtn = e.target.closest('.btn-delete-batch');
+    const target = e.target instanceof Element ? e.target : null;
+    const printBtn = /** @type {HTMLElement | null} */ (target?.closest('.btn-print-lot-packet'));
+    const syncBtn = /** @type {HTMLButtonElement | null} */ (target?.closest('.btn-sync-batch'));
+    const editBtn = /** @type {HTMLElement | null} */ (target?.closest('.btn-edit-batch'));
+    const deleteBtn = /** @type {HTMLElement | null} */ (target?.closest('.btn-delete-batch'));
 
     if (printBtn) {
       const lotId = printBtn.dataset.lot;
-      if (lotId) openLotPdfModal(lotId);
+      if (lotId) {
+        const { openLotPdfModal } = await import('./materials.js');
+        openLotPdfModal(lotId);
+      }
       return;
     }
 
@@ -250,7 +255,8 @@ function bindBatchEvents() {
         showToast(`Recalculated & synchronized Porter split for ${lotId}!`, 'success');
         await loadBatches();
       } catch (err) {
-        showToast('Sync error: ' + err.message, 'error');
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Sync error: ' + msg, 'error');
       } finally {
         syncBtn.disabled = false;
       }
@@ -357,8 +363,9 @@ export function openBatchModal(batch = null) {
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 
   document.getElementById('modal-save').onclick = async () => {
-    const form = document.getElementById('batch-form');
+    const form = /** @type {HTMLFormElement | null} */ (document.getElementById('batch-form'));
     const formData = new FormData(form);
+    /** @type {Record<string, any>} */
     const data = Object.fromEntries(formData);
 
     if (!data.lotId) {
@@ -366,7 +373,7 @@ export function openBatchModal(batch = null) {
       return;
     }
 
-    data.totalPorterCharge = parseFloat(data.totalPorterCharge) || 0;
+    data.totalPorterCharge = parseFloat(String(data.totalPorterCharge)) || 0;
 
     try {
       if (isEdit) {
@@ -390,7 +397,8 @@ export function openBatchModal(batch = null) {
       overlay.classList.add('hidden');
       await loadBatches();
     } catch (err) {
-      showToast('Error saving batch: ' + err.message, 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Error saving batch: ' + msg, 'error');
     }
   };
 }

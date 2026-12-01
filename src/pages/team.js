@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Project Mafia — Team & Staff Management (Admin Only)
  * Add, edit, or remove workers, set salted PIN hashes, and monitor workload
@@ -152,8 +153,9 @@ function bindTeamEvents() {
   });
 
   document.getElementById('team-tbody')?.addEventListener('click', async (e) => {
-    const editBtn = e.target.closest('.edit-member');
-    const deleteBtn = e.target.closest('.delete-member');
+    const target = e.target instanceof Element ? e.target : null;
+    const editBtn = /** @type {HTMLElement | null} */ (target?.closest('.edit-member'));
+    const deleteBtn = /** @type {HTMLElement | null} */ (target?.closest('.delete-member'));
 
     if (editBtn) {
       const id = normalizeId(editBtn.dataset.id);
@@ -262,8 +264,9 @@ function openMemberModal(member = null) {
 
   document.getElementById('team-member-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const form = e.target;
-    const rawPin = form.pin.value.trim();
+    const form = /** @type {HTMLFormElement} */ (e.target);
+    const getVal = (fieldName) => /** @type {HTMLInputElement} */ (form.elements.namedItem(fieldName));
+    const rawPin = getVal('pin').value.trim();
 
     if (!member && !/^\d{4,6}$/.test(rawPin)) {
       showToast('Please enter a 4 to 6 digit numeric PIN', 'error');
@@ -274,13 +277,14 @@ function openMemberModal(member = null) {
       return;
     }
 
+    /** @type {Record<string, any>} */
     const data = {
-      name: form.name.value.trim(),
-      username: form.username.value.trim().toLowerCase(),
-      role: form.role.value === 'admin' ? 'admin' : 'worker',
-      specialty: form.specialty.value.trim(),
-      avatarColor: sanitizeCssColor(form.avatarColor.value),
-      active: form.active.checked
+      name: getVal('name').value.trim(),
+      username: getVal('username').value.trim().toLowerCase(),
+      role: getVal('role').value === 'admin' ? 'admin' : 'worker',
+      specialty: getVal('specialty').value.trim(),
+      avatarColor: sanitizeCssColor(getVal('avatarColor').value),
+      active: getVal('active').checked
     };
 
     try {
@@ -306,7 +310,8 @@ function openMemberModal(member = null) {
       closeFn();
       await loadTeamMembers();
     } catch (err) {
-      showToast('Error saving member: ' + err.message, 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Error saving member: ' + msg, 'error');
     }
   });
 }

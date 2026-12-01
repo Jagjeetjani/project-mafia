@@ -7,7 +7,7 @@
 import {
   getWorkTasks, getTeamMembers, updateTaskStatus, addTaskComment,
   getStaffExpenses, getExpenseStats, settleStaffExpense,
-  add, update, remove, getById, getAll, count
+  add, update, remove, getAll, count
 } from '../db.js';
 import { getCurrentUser, isAdmin, isWorker } from '../auth.js';
 import { formatDate, formatCurrency, showToast, showConfirm, debounce, escapeHtml, sanitizeUrl, normalizeId, idsEqual, getDisplayId, isAlreadyBound, getLocalDateString, showPrompt } from '../utils.js';
@@ -107,7 +107,6 @@ export function renderWorkPortal() {
 }
 
 export async function initWorkPortal() {
-  const user = getCurrentUser();
   currentMembers = await getTeamMembers();
 
   // Populate worker filter for admin in team mode

@@ -8,48 +8,64 @@ import {
   resetProjectOrdersToSeed, resetMaterialOrdersToSeed,
   clearSensitiveSessionData, isStoreCloudVerified
 } from './db.js';
-import { isCloudConnected } from './firebase.js';
-import { getCurrentUser, logout, isAdmin, isWorker, checkAndSeedTeam } from './auth.js';
-import { renderLoginPage, initLoginPage } from './pages/login.js';
-import { renderWorkPortal, initWorkPortal } from './pages/workPortal.js';
-import { renderTeamPage, initTeamPage } from './pages/team.js';
-import { renderDashboard, initDashboard } from './pages/dashboard.js';
-import { renderProjectOrders, initProjectOrders, openProjectModal } from './pages/projects.js';
-import { renderAssignments, initAssignments, openAssignmentModal } from './pages/assignments.js';
-import { renderMaterialOrders, initMaterialOrders, openMaterialModal } from './pages/materials.js';
-import { renderPorterBatches, initPorterBatches, openBatchModal } from './pages/porterBatches.js';
-import { renderCustomers, initCustomers, openCustomerModal } from './pages/customers.js';
-import { renderInvoices, initInvoices, openCreateInvoiceModal } from './pages/invoices.js';
-import { renderImportExport, initImportExport } from './pages/importExport.js';
-import { seedProjectOrders, seedMaterialOrders, seedPorterBatches } from './seedData.js';
-import { showToast, formatCurrency, formatDate, cleanCustomerName, escapeHtml, sanitizeCssColor, idsEqual, isAlreadyBound, closeModalOverlay } from './utils.js';
+import { getCurrentUser, logout, isAdmin, checkAndSeedTeam } from './auth.js';
+import { showToast, formatCurrency, cleanCustomerName, escapeHtml, sanitizeCssColor, idsEqual, isAlreadyBound, closeModalOverlay } from './utils.js';
 
 // Register PWA Service Worker externally (CSP script-src 'self' compliant)
 if (
   typeof window !== 'undefined' &&
   'serviceWorker' in navigator &&
-  (window.location.protocol === 'https:' || window.location.hostname === 'localhost')
+  (window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
 ) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch((err) => {
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      reg.addEventListener('updatefound', () => {
+        const newWorker = reg.installing;
+        if (!newWorker) return;
+        newWorker.addEventListener('statechange', () => {
+          if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+            // Activate updated cache on next navigation or reload cleanly
+            newWorker.postMessage({ type: 'SKIP_WAITING' });
+          }
+        });
+      });
+    }).catch((err) => {
       console.warn('PWA SW registration failed:', err);
     });
   });
+
+  // Reload once if an updated SW takes control so new HTML doesn't request deleted chunk hashes
+  let swRefreshing = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (swRefreshing) return;
+    swRefreshing = true;
+    window.location.reload();
+  });
 }
 
-// Route Definitions with Role Guards
+// Lazy-loaded Route Definitions with Role Guards
 const routes = {
-  dashboard: { render: renderDashboard, init: initDashboard, title: 'Dashboard', adminOnly: true },
-  projects: { render: renderProjectOrders, init: initProjectOrders, title: 'Project Orders', adminOnly: true },
-  assignments: { render: renderAssignments, init: initAssignments, title: 'Assignment & Creative Orders', adminOnly: true },
-  materials: { render: renderMaterialOrders, init: initMaterialOrders, title: 'Material Orders', adminOnly: true },
-  batches: { render: renderPorterBatches, init: initPorterBatches, title: 'Porter Delivery Batches', adminOnly: true },
-  customers: { render: renderCustomers, init: initCustomers, title: 'Customers', adminOnly: true },
-  tasks: { render: renderWorkPortal, init: initWorkPortal, title: 'Work Portal' },
-  team: { render: renderTeamPage, init: initTeamPage, title: 'Team & Staff', adminOnly: true },
-  invoices: { render: renderInvoices, init: initInvoices, title: 'Invoices', adminOnly: true },
-  import: { render: renderImportExport, init: initImportExport, title: 'Import / Export', adminOnly: true },
+  dashboard: { load: () => import('./pages/dashboard.js'), render: 'renderDashboard', init: 'initDashboard', title: 'Dashboard', adminOnly: true },
+  projects: { load: () => import('./pages/projects.js'), render: 'renderProjectOrders', init: 'initProjectOrders', title: 'Project Orders', adminOnly: true },
+  assignments: { load: () => import('./pages/assignments.js'), render: 'renderAssignments', init: 'initAssignments', title: 'Assignment & Creative Orders', adminOnly: true },
+  materials: { load: () => import('./pages/materials.js'), render: 'renderMaterialOrders', init: 'initMaterialOrders', title: 'Material Orders', adminOnly: true },
+  batches: { load: () => import('./pages/porterBatches.js'), render: 'renderPorterBatches', init: 'initPorterBatches', title: 'Porter Delivery Batches', adminOnly: true },
+  customers: { load: () => import('./pages/customers.js'), render: 'renderCustomers', init: 'initCustomers', title: 'Customers', adminOnly: true },
+  tasks: { load: () => import('./pages/workPortal.js'), render: 'renderWorkPortal', init: 'initWorkPortal', title: 'Work Portal' },
+  team: { load: () => import('./pages/team.js'), render: 'renderTeamPage', init: 'initTeamPage', title: 'Team & Staff', adminOnly: true },
+  invoices: { load: () => import('./pages/invoices.js'), render: 'renderInvoices', init: 'initInvoices', title: 'Invoices', adminOnly: true },
+  import: { load: () => import('./pages/importExport.js'), render: 'renderImportExport', init: 'initImportExport', title: 'Import / Export', adminOnly: true },
 };
+
+const routeModuleCache = new Map();
+async function loadRouteModule(pageId) {
+  const route = routes[pageId];
+  if (!route) return null;
+  if (!routeModuleCache.has(pageId)) {
+    routeModuleCache.set(pageId, route.load());
+  }
+  return await routeModuleCache.get(pageId);
+}
 
 let currentPage = 'dashboard';
 
@@ -114,26 +130,14 @@ document.addEventListener('DOMContentLoaded', async () => {
           // Preserve scroll position
           const scrollY = window.scrollY;
 
-          // Surgical refresh: re-run the page's init() to update tables/stats without destroying outer DOM
+          // Surgical refresh: re-run the active page's init() via cached dynamic module without destroying outer DOM
           try {
-            if (currentPage === 'projects') {
-              await initProjectOrders();
-            } else if (currentPage === 'assignments') {
-              await initAssignments();
-            } else if (currentPage === 'materials') {
-              await initMaterialOrders();
-            } else if (currentPage === 'batches') {
-              await initPorterBatches();
-            } else if (currentPage === 'customers') {
-              await initCustomers();
-            } else if (currentPage === 'invoices') {
-              await initInvoices();
-            } else if (currentPage === 'tasks') {
-              await initWorkPortal();
-            } else if (currentPage === 'team') {
-              await initTeamPage();
-            } else if (currentPage === 'dashboard') {
-              await initDashboard();
+            if (routes[currentPage]?.init) {
+              const mod = await loadRouteModule(currentPage);
+              const initFn = mod?.[routes[currentPage].init];
+              if (typeof initFn === 'function') {
+                await initFn();
+              }
             }
           } catch (err) {
             console.error(`Error surgically refreshing page ${currentPage}:`, err);
@@ -177,15 +181,19 @@ async function checkAndSeedDatabase() {
   // Only seed if cloud database is completely empty
   if (pCount === 0 && mCount === 0) {
     console.log('Seeding initial business records to Firebase Cloud...');
+    const { seedProjectOrders, seedMaterialOrders } = await import('./seedData.js');
     await bulkAdd('projectOrders', JSON.parse(JSON.stringify(seedProjectOrders)));
     await bulkAdd('materialOrders', JSON.parse(JSON.stringify(seedMaterialOrders)));
     await syncCustomerDirectory(true);
   }
 
   // Seed Porter Batches if empty and cloud-verified
-  if (bCount === 0 && isStoreCloudVerified('porterBatches') && seedPorterBatches && seedPorterBatches.length > 0) {
-    console.log('Seeding initial Porter Batches to Firebase Cloud...');
-    await bulkAdd('porterBatches', JSON.parse(JSON.stringify(seedPorterBatches)));
+  if (bCount === 0 && isStoreCloudVerified('porterBatches')) {
+    const { seedPorterBatches } = await import('./seedData.js');
+    if (seedPorterBatches && seedPorterBatches.length > 0) {
+      console.log('Seeding initial Porter Batches to Firebase Cloud...');
+      await bulkAdd('porterBatches', JSON.parse(JSON.stringify(seedPorterBatches)));
+    }
   }
 
   // Ensure project orders carry batchId & lotListNumber if linked material order has it
@@ -235,6 +243,7 @@ export async function syncCustomerDirectory(forceReset = false) {
   const customerMap = new Map();
   existingCustomers.forEach(c => customerMap.set(c.name?.toLowerCase(), c));
 
+  const { seedProjectOrders, seedMaterialOrders } = await import('./seedData.js');
   const newCustomers = [];
 
   seedProjectOrders.forEach(order => {
@@ -276,6 +285,7 @@ export async function syncCustomerDirectory(forceReset = false) {
  * 1-Click Complete Force Sync from Verified Seed Data
  */
 export async function forceSyncPreloadedData() {
+  const { seedProjectOrders, seedMaterialOrders } = await import('./seedData.js');
   await resetProjectOrdersToSeed(seedProjectOrders);
   await resetMaterialOrdersToSeed(seedMaterialOrders);
   await syncCustomerDirectory();
@@ -380,9 +390,12 @@ export function setupAppForRole(user) {
     if (searchInput) searchInput.value = '';
 
     if (loginOverlay) {
-      loginOverlay.innerHTML = renderLoginPage();
       loginOverlay.classList.remove('hidden');
-      initLoginPage();
+      import('./pages/login.js').then(({ renderLoginPage, initLoginPage }) => {
+        if (getCurrentUser()) return;
+        loginOverlay.innerHTML = renderLoginPage();
+        initLoginPage();
+      });
     }
     if (appContainer) appContainer.style.display = 'none';
     return;
@@ -499,17 +512,23 @@ export async function navigate(pageId) {
     }
   });
 
-  // Render Page Content
+  // Render & Initialize Page Content via Dynamic Chunk Loader
   const container = document.getElementById('page-container');
   if (!container) return;
 
-  container.innerHTML = routes[pageId].render();
-
-  // Initialize Page Logic
   try {
-    await routes[pageId].init();
+    const mod = await loadRouteModule(pageId);
+    // Abort stale render if user navigated to another route while chunk was loading
+    if (currentPage !== pageId) return;
+    const route = routes[pageId];
+    if (!mod || typeof mod[route.render] !== 'function') return;
+
+    container.innerHTML = mod[route.render]();
+    if (typeof mod[route.init] === 'function') {
+      await mod[route.init]();
+    }
   } catch (err) {
-    console.error(`Error initializing page ${pageId}:`, err);
+    console.error(`Error loading/initializing page ${pageId}:`, err);
   }
 
   // Refresh badges in sidebar & bottom nav
@@ -645,34 +664,39 @@ function openQuickAddMenu() {
   document.getElementById('modal-close').onclick = () => overlay.classList.add('hidden');
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 
-  document.getElementById('qa-project').onclick = () => {
+  document.getElementById('qa-project').onclick = async () => {
     overlay.classList.add('hidden');
-    navigate('projects');
-    setTimeout(() => openProjectModal(), 100);
+    await navigate('projects');
+    const { openProjectModal } = await import('./pages/projects.js');
+    openProjectModal();
   };
 
-  document.getElementById('qa-assignment').onclick = () => {
+  document.getElementById('qa-assignment').onclick = async () => {
     overlay.classList.add('hidden');
-    navigate('assignments');
-    setTimeout(() => openAssignmentModal(), 100);
+    await navigate('assignments');
+    const { openAssignmentModal } = await import('./pages/assignments.js');
+    openAssignmentModal();
   };
 
-  document.getElementById('qa-material').onclick = () => {
+  document.getElementById('qa-material').onclick = async () => {
     overlay.classList.add('hidden');
-    navigate('materials');
-    setTimeout(() => openMaterialModal(), 100);
+    await navigate('materials');
+    const { openMaterialModal } = await import('./pages/materials.js');
+    openMaterialModal();
   };
 
-  document.getElementById('qa-batch').onclick = () => {
+  document.getElementById('qa-batch').onclick = async () => {
     overlay.classList.add('hidden');
-    navigate('batches');
-    setTimeout(() => openBatchModal(), 100);
+    await navigate('batches');
+    const { openBatchModal } = await import('./pages/porterBatches.js');
+    openBatchModal();
   };
 
-  document.getElementById('qa-customer').onclick = () => {
+  document.getElementById('qa-customer').onclick = async () => {
     overlay.classList.add('hidden');
-    navigate('customers');
-    setTimeout(() => openCustomerModal(), 100);
+    await navigate('customers');
+    const { openCustomerModal } = await import('./pages/customers.js');
+    openCustomerModal();
   };
 }
 
@@ -907,10 +931,7 @@ async function refreshNotifications(dot, dropdown) {
   }
   if (!dropdown) return;
   try {
-    const [projects, materials] = await Promise.all([
-      getAll('projectOrders'),
-      getAll('materialOrders'),
-    ]);
+    const projects = await getAll('projectOrders');
 
     const waitingForMaterial = projects.filter(p => p.status === 'waiting');
     const pendingPayment = projects.filter(p => parseFloat(p.pending) > 0);

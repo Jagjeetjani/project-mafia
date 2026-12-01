@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Project Mafia — Authentication & Role-Based Access Control (RBAC)
  * Supports Admin (full financial & business access) and Workers (strictly zero financials, focused on execution)

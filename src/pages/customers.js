@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Customers Page — Customer management with order history
  */
@@ -186,9 +187,10 @@ function bindCustomerEvents() {
 
   // Delegate edit/delete/card-click
   document.getElementById('customer-grid')?.addEventListener('click', async (e) => {
-    const editBtn = e.target.closest('.edit-customer');
-    const deleteBtn = e.target.closest('.delete-customer');
-    const card = e.target.closest('.customer-card');
+    const target = e.target instanceof Element ? e.target : null;
+    const editBtn = /** @type {HTMLElement | null} */ (target?.closest('.edit-customer'));
+    const deleteBtn = /** @type {HTMLElement | null} */ (target?.closest('.delete-customer'));
+    const card = /** @type {HTMLElement | null} */ (target?.closest('.customer-card'));
 
     if (editBtn) {
       e.stopPropagation();
@@ -274,8 +276,9 @@ export function openCustomerModal(customer = null) {
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 
   document.getElementById('modal-save').onclick = async () => {
-    const form = document.getElementById('customer-form');
+    const form = /** @type {HTMLFormElement | null} */ (document.getElementById('customer-form'));
     const formData = new FormData(form);
+    /** @type {Record<string, any>} */
     const data = Object.fromEntries(formData);
 
     if (!data.name) {
@@ -298,7 +301,8 @@ export function openCustomerModal(customer = null) {
       overlay.classList.add('hidden');
       await loadCustomers();
     } catch (err) {
-      showToast('Error: ' + err.message, 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Error: ' + msg, 'error');
     }
   };
 }

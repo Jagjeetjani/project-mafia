@@ -8,9 +8,16 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "lint": "eslint .",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.core.json --noEmit",
+    "verify:build": "node scripts/verify-build.mjs",
+    "audit:ci": "node scripts/audit-check.mjs"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.14.0",
     "jsdom": "^29.1.1",
     "typescript": "~6.0.3",
     "vite": "^8.3.4",

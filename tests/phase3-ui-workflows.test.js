@@ -47,7 +47,7 @@ vi.mock('../src/firebase.js', () => ({
     const item = mockCloudStore.get(storeName)?.get(String(id));
     return item ? JSON.parse(JSON.stringify(item)) : null;
   }),
-  subscribeToStore: vi.fn(() => () => {}),
+  subscribeToStore: vi.fn(() => () => { }),
   unsubscribeAllStores: vi.fn(),
   isCloudConnected: vi.fn(() => true),
   CLOUD_STORES: [
@@ -93,7 +93,7 @@ vi.mock('idb', () => ({
 
 vi.mock('chart.js/auto', () => ({
   default: class MockChart {
-    destroy() {}
+    destroy() { }
   }
 }));
 
@@ -186,7 +186,7 @@ describe('Phase 3 — Customer 360 Aggregation Across Projects, Materials & Crea
   });
 
   it('aggregates projectOrders, materialOrders, and assignmentOrders by normalized phone OR name, and auto-syncs Creative-only customers', async () => {
-    const cust = await add('customers', { id: 'cust_aarav', name: 'Aarav Sharma', phone: '9888284126', email: 'aarav@example.com' });
+    await add('customers', { id: 'cust_aarav', name: 'Aarav Sharma', phone: '9888284126', email: 'aarav@example.com' });
 
     // 1. Project Order matched by name (phone empty)
     await add('projectOrders', {

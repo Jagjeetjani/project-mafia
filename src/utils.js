@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Utility functions
  */
@@ -146,7 +147,7 @@ export function timeAgo(dateStr) {
   if (!dateStr) return '';
   const date = new Date(dateStr);
   const now = new Date();
-  const diff = now - date;
+  const diff = now.getTime() - date.getTime();
   const minutes = Math.floor(diff / 60000);
   const hours = Math.floor(diff / 3600000);
   const days = Math.floor(diff / 86400000);
@@ -507,15 +508,17 @@ export function showUndoToast(message, onUndo, duration = 8000) {
     </button>
   `;
 
-  const undoBtn = toast.querySelector('.btn-undo-action');
-  undoBtn.onclick = async () => {
-    undoBtn.disabled = true;
-    undoBtn.textContent = 'Restoring...';
-    if (typeof onUndo === 'function') {
-      await onUndo();
-    }
-    toast.remove();
-  };
+  const undoBtn = /** @type {HTMLButtonElement | null} */ (toast.querySelector('.btn-undo-action'));
+  if (undoBtn) {
+    undoBtn.onclick = async () => {
+      undoBtn.disabled = true;
+      undoBtn.textContent = 'Restoring...';
+      if (typeof onUndo === 'function') {
+        await onUndo();
+      }
+      toast.remove();
+    };
+  }
 
   container.appendChild(toast);
   setTimeout(() => {
@@ -616,7 +619,7 @@ export function showPrompt({
     `;
 
     document.body.appendChild(subOverlay);
-    const inputEl = subOverlay.querySelector('#prompt-modal-input');
+    const inputEl = /** @type {HTMLInputElement | null} */ (subOverlay.querySelector('#prompt-modal-input'));
     setTimeout(() => inputEl?.focus(), 0);
 
     const finish = (val) => {
@@ -625,16 +628,21 @@ export function showPrompt({
       resolve(val);
     };
 
-    subOverlay.querySelector('#prompt-cancel-x').onclick = () => finish(null);
-    subOverlay.querySelector('#prompt-cancel').onclick = () => finish(null);
+    const closeX = /** @type {HTMLElement | null} */ (subOverlay.querySelector('#prompt-cancel-x'));
+    const cancelBtn = /** @type {HTMLElement | null} */ (subOverlay.querySelector('#prompt-cancel'));
+    const formEl = /** @type {HTMLFormElement | null} */ (subOverlay.querySelector('#prompt-modal-form'));
+    if (closeX) closeX.onclick = () => finish(null);
+    if (cancelBtn) cancelBtn.onclick = () => finish(null);
     subOverlay.onclick = (e) => {
       if (e.target === subOverlay) finish(null);
     };
-    subOverlay.querySelector('#prompt-modal-form').onsubmit = (e) => {
-      e.preventDefault();
-      const val = inputEl?.value?.trim() || '';
-      finish(val || null);
-    };
+    if (formEl) {
+      formEl.onsubmit = (e) => {
+        e.preventDefault();
+        const val = inputEl?.value?.trim() || '';
+        finish(val || null);
+      };
+    }
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
@@ -644,7 +652,11 @@ export function showPrompt({
   });
 }
 
-// Multi-field secondary input modal (non-blocking replacement for stacked prompts; stacks safely over existing modals)
+/**
+ * Multi-field secondary input modal (non-blocking replacement for stacked prompts; stacks safely over existing modals)
+ * @param {{ title?: string, fields?: Array<{ name: string, label: string, type?: string, step?: string, defaultValue?: string, placeholder?: string, required?: boolean, fullWidth?: boolean }>, confirmText?: string }} [options]
+ * @returns {Promise<Record<string, any> | null>}
+ */
 export function showMultiInputModal({
   title = 'Enter Details',
   fields = [],
@@ -709,16 +721,21 @@ export function showMultiInputModal({
       resolve(val);
     };
 
-    subOverlay.querySelector('#multi-prompt-cancel-x').onclick = () => finish(null);
-    subOverlay.querySelector('#multi-prompt-cancel').onclick = () => finish(null);
+    const closeX = /** @type {HTMLElement | null} */ (subOverlay.querySelector('#multi-prompt-cancel-x'));
+    const cancelBtn = /** @type {HTMLElement | null} */ (subOverlay.querySelector('#multi-prompt-cancel'));
+    const formEl = /** @type {HTMLFormElement | null} */ (subOverlay.querySelector('#multi-prompt-form'));
+    if (closeX) closeX.onclick = () => finish(null);
+    if (cancelBtn) cancelBtn.onclick = () => finish(null);
     subOverlay.onclick = (e) => {
       if (e.target === subOverlay) finish(null);
     };
-    subOverlay.querySelector('#multi-prompt-form').onsubmit = (e) => {
-      e.preventDefault();
-      const formData = new FormData(e.target);
-      finish(Object.fromEntries(formData));
-    };
+    if (formEl) {
+      formEl.onsubmit = (e) => {
+        e.preventDefault();
+        const formData = new FormData(formEl);
+        finish(Object.fromEntries(formData));
+      };
+    }
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         e.stopPropagation();

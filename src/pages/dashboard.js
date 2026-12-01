@@ -1,8 +1,9 @@
+// @ts-check
 /**
  * Dashboard Page — Overview with charts and key metrics
  */
-import { getDashboardStats, getAll } from '../db.js';
-import { formatCurrency, formatCurrencyCompact, timeAgo, normalizeStatus, getStatusLabel, escapeHtml, isAlreadyBound } from '../utils.js';
+import { getDashboardStats } from '../db.js';
+import { formatCurrencyCompact, timeAgo, normalizeStatus, getStatusLabel, escapeHtml, isAlreadyBound } from '../utils.js';
 import { isAdmin } from '../auth.js';
 import Chart from 'chart.js/auto';
 
@@ -169,7 +170,7 @@ function renderCharts(stats) {
   const directMaterials = stats.materialStats.directSales || stats.materialStats.orders.filter(o => o.orderType !== 'Project Order' && !o.linkedProjectId);
 
   // Revenue Chart
-  const revenueCtx = document.getElementById('chart-revenue');
+  const revenueCtx = /** @type {HTMLCanvasElement | null} */ (document.getElementById('chart-revenue'));
   if (revenueCtx) {
     revenueChart = new Chart(revenueCtx, {
       type: 'bar',
@@ -208,7 +209,7 @@ function renderCharts(stats) {
           },
           tooltip: {
             callbacks: {
-              label: (ctx) => `${ctx.dataset.label}: ₹${ctx.raw.toLocaleString('en-IN')}`,
+              label: (ctx) => `${ctx.dataset.label}: ₹${(Number(ctx.raw) || 0).toLocaleString('en-IN')}`,
             },
           },
         },
@@ -249,7 +250,7 @@ function renderCharts(stats) {
       return colorMap[ns] || chartColors.purple;
     });
 
-    statusChart = new Chart(statusCtx, {
+    statusChart = new Chart(/** @type {HTMLCanvasElement} */ (statusCtx), {
       type: 'doughnut',
       data: {
         labels: statusLabels.map(s => getStatusLabel(normalizeStatus(s))),
@@ -298,7 +299,7 @@ function renderCharts(stats) {
       return `${months[parseInt(mon) - 1]} ${y}`;
     });
 
-    profitChart = new Chart(profitCtx, {
+    profitChart = new Chart(/** @type {HTMLCanvasElement} */ (profitCtx), {
       type: 'line',
       data: {
         labels: monthLabels,
@@ -334,7 +335,7 @@ function renderCharts(stats) {
           },
           tooltip: {
             callbacks: {
-              label: (ctx) => `${ctx.dataset.label}: ₹${ctx.raw.toLocaleString('en-IN')}`,
+              label: (ctx) => `${ctx.dataset.label}: ₹${(Number(ctx.raw) || 0).toLocaleString('en-IN')}`,
             },
           },
         },
@@ -387,7 +388,7 @@ async function renderRecentActivity(stats) {
   ];
 
   // Sort by most recent
-  allOrders.sort((a, b) => new Date(b.time || 0) - new Date(a.time || 0));
+  allOrders.sort((a, b) => new Date(b.time || 0).getTime() - new Date(a.time || 0).getTime());
   const recent = allOrders.slice(0, 8);
 
   if (recent.length === 0) {

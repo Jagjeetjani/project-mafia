@@ -4,10 +4,9 @@
  */
 import {
   getMaterialOrders, add, update, remove, getMaterialStats, getAll, getById,
-  resetMaterialOrdersToSeed, getConsolidatedProcurement, batchOrdersIntoLot, getLotPacketData, searchCatalog,
+  getConsolidatedProcurement, batchOrdersIntoLot, getLotPacketData, searchCatalog,
   restoreFromTrash
 } from '../db.js';
-import { seedMaterialOrders } from '../seedData.js';
 import {
   formatCurrency, formatDate, normalizeStatus, getStatusLabel,
   showToast, showConfirm, debounce, formatDateForInput,
@@ -16,7 +15,6 @@ import {
   isAlreadyBound, createModalAbortSignal, closeModalOverlay, getLocalDateString
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
-import { openInvoiceStudioModal, showInvoicePreview } from './invoices.js';
 import { navigate } from '../main.js';
 
 let currentOrders = [];
@@ -26,7 +24,7 @@ const pageSize = 15;
 let searchQuery = '';
 let typeFilter = '';
 let statusFilter = '';
-let selectedOrderIds = new Set();
+const selectedOrderIds = new Set();
 
 export function renderMaterialOrders() {
   return `
@@ -519,6 +517,7 @@ function bindMaterialEvents() {
       const inv = (currentInvoices || []).find(i => idsEqual(i.id, invId));
       if (inv) {
         await navigate('invoices');
+        const { showInvoicePreview } = await import('./invoices.js');
         showInvoicePreview(inv);
         return;
       }
@@ -528,6 +527,7 @@ function bindMaterialEvents() {
     if (invAction) {
       const orderId = normalizeId(invAction.dataset.orderId);
       const invId = invAction.dataset.invoiceId ? normalizeId(invAction.dataset.invoiceId) : null;
+      const { showInvoicePreview, openInvoiceStudioModal } = await import('./invoices.js');
       if (invId) {
         const inv = (currentInvoices || []).find(i => idsEqual(i.id, invId));
         if (inv) {
@@ -960,7 +960,7 @@ export async function openConsolidatedProcurementModal() {
           btn.innerHTML = `<span class="material-icons-round" style="font-size:18px;">check</span><span>Copied!</span>`;
           setTimeout(() => { btn.innerHTML = originalHTML; }, 2000);
         }
-      } catch (err) {
+      } catch (_err) {
         showToast('Could not copy automatically. Please select text manually.', 'error');
       }
     });
@@ -1012,7 +1012,7 @@ export async function openConsolidatedProcurementModal() {
     document.getElementById('btn-print-procure-sheet')?.addEventListener('click', () => {
       const printSheet = document.getElementById('printable-procurement-sheet');
       if (!printSheet) return;
-      let printWindow = null;
+      let printWindow;
       try {
         printWindow = window.open('', '_blank', 'width=960,height=720');
       } catch {
@@ -1370,6 +1370,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
     if (inv) {
       closeModalOverlay();
       await navigate('invoices');
+      const { showInvoicePreview } = await import('./invoices.js');
       showInvoicePreview(inv);
     }
   });

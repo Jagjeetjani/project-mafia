@@ -140,3 +140,39 @@
 ### 3. Static Regression Pattern Scan
 - Verified `0` matches for `\bprompt\(` and `toISOString\(\)\.split\(` across `src/`.
 - Verified `0` matches for `maximum-scale` and `user-scalable` restrictions in `index.html`.
+
+---
+
+## Phase 4 Verification Run & Before/After Benchmarks (2026-12-01)
+
+### 1. Performance & Asset Metrics (Before Phase 4 vs After Phase 4)
+*(Baseline Before = verified Phase 3 checkpoint build; After = verified Phase 4 `npm run build` + `vite preview` + image measurements.)*
+
+| Metric | Before (Phase 3 Checkpoint) | After (Phase 4) | Measured Delta |
+| :--- | :---: | :---: | :---: |
+| **Entry JS Chunk (`index-*.js`)** | `606.16 kB` (`154.09 kB` gzip) | **`81.98 kB` (`22.80 kB` gzip)** | **`-86.5%` raw / `-85.2%` gzip** |
+| **Startup JS Downloaded on Boot (`index` + preloads)** | `1,011.24 kB` (`280.14 kB` gzip) (`5` chunks incl. Chart.js, Catalog, SeedData) | **`244.43 kB` (`72.46 kB` gzip)** (`index`, `vendor-firebase`, `vendor-idb`, `rolldown-runtime`) | **`-75.8%` raw / `-74.1%` gzip** |
+| **Largest JS Chunk Overall** | `606.16 kB` (`index-*.js`, eager) | **`202.13 kB` (`vendor-chart`, `69.27 kB` gzip, lazy on Dashboard)** | **`-66.7%` max chunk; deferred off startup** |
+| **Lazy Domain Data Chunks** | Bundled synchronously into startup | `catalog-data` (`123.04 kB` / `17.70 kB` gzip), `seed-data` (`40.77 kB` / `7.35 kB` gzip), `recipe-data` (`7.48 kB` / `1.69 kB` gzip) | **Loaded only when triggered** |
+| **Icons, QR & Static Scaffold Assets** | `1,787,205 B` (`~1.79 MB`, incl. `3×541 KB` JPEG-as-PNG & `71.9 KB` `paymentQr.js`) | **`301,600 B` (`~301.6 KB`, genuine optimized PNGs `512/192/180` + `./payment-qr.jpg`)** | **`-1,485,605 B` (`-83.1%`)** |
+| **SW Precache Manifest Coverage** | `5` entries (included 2 missing SVGs, broken `Promise` offline nav) | **`27` built entries** (`BUILD_VERSION = 'c85b2c7250'`, awaited offline fallback) | **All shell, icons & lazy chunks offline-ready** |
+| **Production Build Time (`vite build`)** | `768ms` (`40` modules, `>600 kB` warning) | `1.84s` (warm cache `354ms`, `40` modules, **0 chunk warnings**) | **Chunk size warning eliminated** |
+
+### 2. Full CI Quality & Test Pipeline Verification
+- **`npm run lint` (`eslint .`):** **PASS** (`0` errors, `0` warnings across `src/`, `public/sw.js`, `tests/`, `scripts/`, `vite.config.js`).
+- **`npm run typecheck` (`tsc -p tsconfig.json --noEmit && tsc -p tsconfig.core.json --noEmit`):** **PASS** (`0` errors across all 10 `@ts-check` core/leaf modules + `src/types.d.ts`).
+- **Full-repo diagnostic delta (`tsc --noEmit --allowJs --checkJs`):** Reduced from **`1,744`** lines at audit baseline to **`321`** lines (remaining DOM casts in un-annotated UI pages); unused symbols **`TS6133: 16 -> 0`**.
+- **`npm run audit:ci` (`node scripts/audit-check.mjs`):** **PASS** (`0` critical, `0` unallowlisted high runtime vulnerabilities; logs `4` tracked upstream transitive advisories in unused `@firebase/firestore` -> `@grpc/grpc-js <=1.13.5`).
+- **`npm run build` (`vite build`) + `npm run verify:build` (`node scripts/verify-build.mjs`):** **PASS** (`exit 0`; verifies `index.html`, `sw.js` hash injection, `manifest.json`, PNG/QR assets, `<250 kB` entry budget, and all `20` `dist/assets/` included in `PRECACHE_ASSETS`).
+- **`npm test` (`vitest run`):** **PASS — 55 / 55 tests passed across 10 test files** (`0` failed, `0` skipped, `18.32s`):
+  - Phases 1–3 suites: `51 / 51` passed (`tests/phase1-security.test.js` `14/14`, `phase2-*` `17/17`, `phase3-*` `20/20`).
+  - `tests/phase4-pwa-performance-ci.test.js`: **4 / 4 passed**:
+    1. Manifest + genuine PNG signatures (`512x512`, `192x192`, `180x180`) + JPEG QR + dead scaffold deletion + zero inline base64 QR (`PASS`).
+    2. Service Worker full lifecycle VM simulation: `{ cache: 'reload' }` install precaching, `activate` purge of legacy cache `'project-mafia-cache-v1'`, offline navigation `/?source=pwa#projects` returning `200 OK` HTML, offline lazy chunk `projects-*.js` & QR `200 OK`, Firebase RTDB bypass, and online reconnect refresh to `v2-html` (`PASS`).
+    3. Dynamic imports in `main.js` / lazy `catalog.json` & `projectRecipes.js` in `db.js` / built `dist/index.html` preloading only core startup bundles (`PASS`).
+    4. `.github/workflows/deploy.yml` CI gates, non-PR deploy guard, concurrency setting, and zero `@ts-nocheck` across `src/` (`PASS`).
+- **Live Vite Preview Verification (`vite preview` HTTP checks on `dist/`):** **PASS** — `/index.html` (`200 text/html`), `/manifest.json` (`200 application/json`), `/sw.js` (`200 text/javascript`), `/logo.png` (`200 image/png`), `/favicon.png` (`200 image/png`), `/apple-touch-icon.png` (`200 image/png`), `/payment-qr.jpg` (`200 image/jpeg`), `/assets/index-CBr-MRIv.js` (`200 text/javascript`), `/assets/projects-BZo7891i.js` (`200 text/javascript`).
+
+### 3. Independent 4-Phase Static Re-Audit Scan
+- Verified `0` occurrences of `eval(`, `new Function(`, `data-pin`, `\bprompt\(`, `toISOString\(\)\.split\(`, `@ts-nocheck`, `user-scalable`, and `maximum-scale` across `index.html`, `src/`, and `public/`.
+- Verified only 1 `document.write` exists (`src/pages/materials.js:1030`), sanitized via `escapeHtml()` with null-guarded `window.open` + `triggerSafePrint('modal')` fallback.

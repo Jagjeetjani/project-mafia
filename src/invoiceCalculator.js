@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Invoice & Profit Calculation Engine (matching C:\INVOICE\calculator.py)
  * 

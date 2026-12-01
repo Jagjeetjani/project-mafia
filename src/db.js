@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Database Module — 100% Cloud-Native with Firebase Realtime Database
  * + Local IndexedDB Offline Resilience & Multi-Device Collision-Proof IDs
@@ -16,9 +17,23 @@ import {
   unsubscribeAllStores,
   CLOUD_STORES
 } from './firebase.js';
-import catalogData from './data/catalog.json';
-import { defaultProjectRecipes } from './data/projectRecipes.js';
 import { normalizeId, idsEqual, getDisplayId, round2, getLocalDateString, findCatalogMatch } from './utils.js';
+
+let _defaultCatalogPromise = null;
+async function getDefaultCatalogData() {
+  if (!_defaultCatalogPromise) {
+    _defaultCatalogPromise = import('./data/catalog.json').then(m => m.default || []);
+  }
+  return _defaultCatalogPromise;
+}
+
+let _defaultRecipesPromise = null;
+async function getDefaultProjectRecipes() {
+  if (!_defaultRecipesPromise) {
+    _defaultRecipesPromise = import('./data/projectRecipes.js').then(m => m.defaultProjectRecipes || []);
+  }
+  return _defaultRecipesPromise;
+}
 
 // In-memory responsive cache for instant UI performance
 const memoryCache = new Map();
@@ -169,7 +184,7 @@ export async function loadFromLocalStore(storeName) {
   try {
     const db = await getLocalDB();
     return await db.getAll(storeName);
-  } catch (e) {
+  } catch (_e) {
     return [];
   }
 }
@@ -352,19 +367,25 @@ export async function initDB(storesOverride = null) {
   // Seed default catalog & project recipes ONLY when cloud actually verified the store is empty
   if (storesToInit.includes('catalog') && cloudVerifiedStores.has('catalog')) {
     const existingCatalog = memoryCache.get('catalog') || [];
-    if (existingCatalog.length === 0 && catalogData && catalogData.length > 0) {
-      cloudBulkSave('catalog', catalogData).catch(e => console.warn('Catalog cloud save:', e));
-      memoryCache.set('catalog', catalogData);
-      bulkSaveToLocalStore('catalog', catalogData).catch(() => {});
+    if (existingCatalog.length === 0) {
+      const catalogData = await getDefaultCatalogData();
+      if (catalogData && catalogData.length > 0) {
+        cloudBulkSave('catalog', catalogData).catch(e => console.warn('Catalog cloud save:', e));
+        memoryCache.set('catalog', catalogData);
+        bulkSaveToLocalStore('catalog', catalogData).catch(() => {});
+      }
     }
   }
 
   if (storesToInit.includes('projectTemplates') && cloudVerifiedStores.has('projectTemplates')) {
     const existingTemplates = memoryCache.get('projectTemplates') || [];
-    if (existingTemplates.length === 0 && defaultProjectRecipes && defaultProjectRecipes.length > 0) {
-      cloudBulkSave('projectTemplates', defaultProjectRecipes).catch(e => console.warn('Templates cloud save:', e));
-      memoryCache.set('projectTemplates', defaultProjectRecipes);
-      bulkSaveToLocalStore('projectTemplates', defaultProjectRecipes).catch(() => {});
+    if (existingTemplates.length === 0) {
+      const defaultProjectRecipes = await getDefaultProjectRecipes();
+      if (defaultProjectRecipes && defaultProjectRecipes.length > 0) {
+        cloudBulkSave('projectTemplates', defaultProjectRecipes).catch(e => console.warn('Templates cloud save:', e));
+        memoryCache.set('projectTemplates', defaultProjectRecipes);
+        bulkSaveToLocalStore('projectTemplates', defaultProjectRecipes).catch(() => {});
+      }
     }
   }
 
@@ -612,7 +633,7 @@ async function deleteDirectWithoutTrash(storeName, id) {
   await deleteFromLocalStore(storeName, id);
   try {
     await cloudDelete(storeName, id);
-  } catch (err) {
+  } catch (_err) {
     await queueOfflineAction('delete', storeName, { id });
   }
 }
@@ -1112,7 +1133,7 @@ export async function resetMaterialOrdersToSeed(seedOrders) {
 export async function getProjectTemplates() {
   const custom = await getAll('projectTemplates');
   if (custom && custom.length > 0) return custom;
-  return defaultProjectRecipes;
+  return await getDefaultProjectRecipes();
 }
 
 export async function saveProjectTemplate(template) {
@@ -1141,7 +1162,7 @@ export async function deleteProjectTemplate(templateId) {
 export async function getCatalog() {
   const items = await getAll('catalog');
   if (items && items.length > 0) return items;
-  return catalogData;
+  return await getDefaultCatalogData();
 }
 
 export async function searchCatalog(query = '', limit = 25) {
@@ -1255,7 +1276,7 @@ export async function getConsolidatedProcurement(filterMode = 'pending') {
   ]);
 
   // Select which orders to consolidate
-  let ordersToProcess = [];
+  let ordersToProcess;
   if (filterMode === 'pending') {
     // All orders that are un-batched or still pending wholesaler procurement
     ordersToProcess = materialOrders.filter(m =>
@@ -1379,7 +1400,7 @@ export async function batchOrdersIntoLot(
     getAll('materialOrders')
   ]);
 
-  let batch = existingBatches.find(b => (b.lotId || '').trim().toUpperCase() === targetKey);
+  const batch = existingBatches.find(b => (b.lotId || '').trim().toUpperCase() === targetKey);
   const canonicalLotId = batch ? batch.lotId : cleanLotId;
   const isAppend = Boolean(options.appendMode || (batch && porterCharge === null));
 
@@ -1643,7 +1664,7 @@ export async function getWorkTasks(filters = {}) {
     const priorityWeight = { urgent: 3, standard: 2, relaxed: 1 };
     const pDiff = (priorityWeight[b.priority] || 2) - (priorityWeight[a.priority] || 2);
     if (pDiff !== 0) return pDiff;
-    return new Date(a.dueDate || '9999-12-31') - new Date(b.dueDate || '9999-12-31');
+    return new Date(a.dueDate || '9999-12-31').getTime() - new Date(b.dueDate || '9999-12-31').getTime();
   });
 }
 
@@ -1797,7 +1818,7 @@ export async function getAssignmentOrders(filters = {}) {
     );
   }
 
-  return orders.sort((a, b) => new Date(b.orderDate || 0) - new Date(a.orderDate || 0));
+  return orders.sort((a, b) => new Date(b.orderDate || 0).getTime() - new Date(a.orderDate || 0).getTime());
 }
 
 export async function getAssignmentStats() {
@@ -1919,7 +1940,7 @@ export async function getStaffExpenses(filters = {}) {
     expenses = expenses.filter(e => idsEqual(e.linkedProjectId, filters.projectId));
   }
 
-  return expenses.sort((a, b) => new Date(b.date || b.createdAt || 0) - new Date(a.date || a.createdAt || 0));
+  return expenses.sort((a, b) => new Date(b.date || b.createdAt || 0).getTime() - new Date(a.date || a.createdAt || 0).getTime());
 }
 
 export async function getExpenseStats(workerId = null) {

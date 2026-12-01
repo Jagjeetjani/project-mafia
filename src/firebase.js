@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Firebase Realtime Database Engine — Pure Cloud Backend
  * All business data is stored exclusively in Firebase Cloud.
@@ -208,7 +209,7 @@ export async function getCloudCounts() {
       try {
         const items = await cloudGetAll(store);
         counts[store] = items.length;
-      } catch (err) {
+      } catch (_err) {
         counts[store] = 0;
       }
     })

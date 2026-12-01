@@ -1,7 +1,7 @@
 # Project Mafia — Comprehensive End-to-End Software & Security Audit Report
 
 > [!IMPORTANT]
-> **Audit Scope & Safety Posture:** Initial audit baseline captured at commit `fd52397`. **Phase 1 Client Security Fixes (`14 / 14` tests), Phase 2 Data Integrity & Business Logic Fixes (`HIGH-01`, `HIGH-02`, `HIGH-03`, `HIGH-05`, `HIGH-06`, `HIGH-08`, `HIGH-09`), and Phase 3 Frontend Stability, Print CSS, Listeners & Parsing Fixes (`HIGH-04`, `HIGH-07`, `MED-02`, `MED-03`, `LOW-01`; `51 / 51` total tests passing) are complete and verified — see [FIX_LOG.md](./FIX_LOG.md), [TEST_RESULTS.md](./TEST_RESULTS.md), [REMAINING_RISKS.md](./REMAINING_RISKS.md).** Server-side Firebase Authentication & RTDB rules deployment (`database.rules.json`, [FIREBASE_MIGRATION_GUIDE.md](./FIREBASE_MIGRATION_GUIDE.md)) remain postponed per user instruction; **Phase 4 (Performance, PWA & CI)** awaits user review & approval before execution.
+> **Audit Scope & Safety Posture:** Initial audit baseline captured at commit `fd52397`. **All four remediation phases (Phase 1 Client Security, Phase 2 Data Integrity & Business Logic, Phase 3 Frontend Stability/Print/Parsing, and Phase 4 Performance, PWA Hardening, Code Quality & CI/CD) are complete and verified (`55 / 55` tests passing across 10 Vitest suites, ESLint `0` errors, core TS checkJs `0` errors, production bundle entry reduced `606.16 kB -> 81.98 kB` / `154.09 kB -> 22.80 kB` gzip).** Server-side Firebase Authentication & RTDB rules deployment (`database.rules.json`, [FIREBASE_MIGRATION_GUIDE.md](./FIREBASE_MIGRATION_GUIDE.md)) remain postponed per user instruction until final production cutover review. See [FIX_LOG.md](./FIX_LOG.md), [TEST_RESULTS.md](./TEST_RESULTS.md), and [REMAINING_RISKS.md](./REMAINING_RISKS.md).
 
 ---
 

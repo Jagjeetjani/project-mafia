@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Pre-defined Project Recipes (Bill of Materials)
  * Reusable blueprints for popular electronics & IoT projects.

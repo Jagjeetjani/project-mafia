@@ -4,11 +4,10 @@
  */
 import {
   getProjectOrders, add, update, remove, getProjectStats, getAll, count,
-  linkProjectToMaterial, getProjectTemplates, saveProjectTemplate,
+  getProjectTemplates, saveProjectTemplate,
   searchCatalog, autoCreateLinkedMaterialOrder, restoreFromTrash,
   syncProjectTask
 } from '../db.js';
-import { seedProjectOrders } from '../seedData.js';
 import {
   formatCurrency, formatDate, normalizeStatus, getStatusLabel,
   showToast, showConfirm, showPrompt, debounce, formatDateForInput,
@@ -17,7 +16,6 @@ import {
   isAlreadyBound, createModalAbortSignal, closeModalOverlay, getLocalDateString, findCatalogMatch
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
-import { openLotPdfModal } from './materials.js';
 import { navigate } from '../main.js';
 
 let currentOrders = [];
@@ -393,6 +391,7 @@ function bindProjectEvents() {
     if (lotBtn) {
       const lotId = lotBtn.dataset.lot;
       if (lotId) {
+        const { openLotPdfModal } = await import('./materials.js');
         openLotPdfModal(lotId);
         return;
       }
@@ -628,9 +627,8 @@ export async function openProjectModal(order = null) {
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
 
-  // Fetch material orders, project recipes, and team members for delegation
-  const [materialOrders, recipes, teamMembers] = await Promise.all([
-    getAll('materialOrders'),
+  // Fetch project recipes and team members for delegation
+  const [recipes, teamMembers] = await Promise.all([
     getProjectTemplates(),
     getAll('teamMembers')
   ]);
