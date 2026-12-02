@@ -17,6 +17,7 @@ import {
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
 import { navigate } from '../main.js';
+import { calculateSellingUnitPrice } from '../invoiceCalculator.js';
 
 let currentOrders = [];
 let currentInvoices = [];
@@ -321,7 +322,7 @@ function renderMaterialTable() {
           </div>
           ${mappedInvoice ? `
             <div style="margin-top:2px;">
-              <span class="status-badge view-order-invoice" data-invoice-id="${escapeHtml(mappedInvoice.id)}" style="cursor:pointer; display:inline-flex; align-items:center; gap:3px; font-size:0.68rem; background:rgba(99,102,241,0.12); color:var(--accent-primary-light); border:1px solid rgba(99,102,241,0.25);" title="View Tax Invoice (${escapeHtml(mappedInvoice.metadata?.invoice_no)})">
+              <span class="status-badge view-order-invoice" data-invoice-id="${escapeHtml(mappedInvoice.id)}" style="cursor:pointer; display:inline-flex; align-items:center; gap:3px; font-size:0.68rem; background:rgba(99,102,241,0.12); color:var(--accent-primary-light); border:1px solid rgba(99,102,241,0.25);" title="View Customer Invoice (${escapeHtml(mappedInvoice.metadata?.invoice_no)})">
                 <span class="material-icons-round" style="font-size:11px;">receipt</span>
                 <span>${escapeHtml(mappedInvoice.metadata?.invoice_no || 'Invoice')}</span>
               </span>
@@ -386,7 +387,7 @@ function renderMaterialTable() {
                 <span class="material-icons-round">print</span>
               </button>
             ` : ''}
-            <button title="${mappedInvoice ? 'View Tax Invoice (' + escapeHtml(mappedInvoice.metadata?.invoice_no || '') + ')' : 'Create & Map Invoice for this Component Order'}" class="btn-invoice-action ${mappedInvoice ? 'has-invoice' : ''}" data-order-id="${escapeHtml(order.id)}" data-invoice-id="${mappedInvoice ? escapeHtml(mappedInvoice.id) : ''}">
+            <button title="${mappedInvoice ? 'View Customer Invoice (' + escapeHtml(mappedInvoice.metadata?.invoice_no || '') + ')' : 'Create & Map Invoice for this Component Order'}" class="btn-invoice-action ${mappedInvoice ? 'has-invoice' : ''}" data-order-id="${escapeHtml(order.id)}" data-invoice-id="${mappedInvoice ? escapeHtml(mappedInvoice.id) : ''}">
               <span class="material-icons-round" style="color:${mappedInvoice ? 'var(--accent-primary-light)' : 'var(--text-tertiary)'};">
                 ${mappedInvoice ? 'receipt_long' : 'post_add'}
               </span>
@@ -953,13 +954,21 @@ export async function openConsolidatedProcurementModal() {
     });
 
     // Confirm Batch button
+    let isConfirmingBatch = false;
     document.getElementById('btn-confirm-batch')?.addEventListener('click', async () => {
-      const lotId = document.getElementById('batch-lot-id').value.trim();
-      const porterCharge = parseFloat(document.getElementById('batch-porter-charge').value) || 0;
-      const wholesaler = document.getElementById('batch-wholesaler-name').value.trim() || 'Rajindra Electronics';
+      if (isConfirmingBatch) return;
+
+      const confirmBtn = document.getElementById('btn-confirm-batch');
+      const lotId = document.getElementById('batch-lot-id')?.value.trim() || '';
+      const porterCharge = parseFloat(document.getElementById('batch-porter-charge')?.value) || 0;
+      const wholesaler = document.getElementById('batch-wholesaler-name')?.value.trim() || 'Rajindra Electronics';
 
       if (!lotId) {
         showToast('Please specify a Lot Identifier (e.g. LOT-12)', 'error');
+        return;
+      }
+      if (porterCharge < 0) {
+        showToast('Porter delivery charge cannot be negative', 'error');
         return;
       }
 
@@ -975,15 +984,28 @@ export async function openConsolidatedProcurementModal() {
       );
       if (!confirmed) return;
 
-      const batchedCount = await batchOrdersIntoLot(orderIds, lotId, porterCharge, wholesaler);
-      showToast(`Successfully batched ${batchedCount} orders into ${lotId}!`, 'success');
+      isConfirmingBatch = true;
+      if (confirmBtn) confirmBtn.disabled = true;
 
-      // Refresh procurement view and material orders page
-      procurement = await getConsolidatedProcurement(currentFilter);
-      renderView();
-      await loadMaterialOrders();
-      renderMaterialStats();
-      await updateBadges();
+      try {
+        const batchedCount = await batchOrdersIntoLot(orderIds, lotId, porterCharge, wholesaler);
+        showToast(`Successfully batched ${batchedCount} orders into ${lotId}!`, 'success');
+
+        // Refresh procurement view and material orders page
+        procurement = await getConsolidatedProcurement(currentFilter);
+        renderView();
+        await loadMaterialOrders();
+        renderMaterialStats();
+        await updateBadges();
+      } catch (err) {
+        console.error('Error batching procurement orders:', err);
+        showToast('Error batching orders: ' + (err?.message || 'Unexpected error'), 'error');
+      } finally {
+        isConfirmingBatch = false;
+        if (confirmBtn && document.body.contains(confirmBtn)) {
+          confirmBtn.disabled = false;
+        }
+      }
     });
 
     // Print button with automatic inline fallback if popup blocker is active
@@ -1092,7 +1114,7 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
           <span>Loads invoice components, customer name, contact, total price, and wholesale costs.</span>
           ${mappedInvoice ? `
             <button type="button" class="btn-xs btn-secondary btn-modal-view-invoice" data-invoice-id="${escapeHtml(mappedInvoice.id)}" style="padding:2px 8px; font-size:0.72rem;">
-              <span class="material-icons-round" style="font-size:12px;">visibility</span> View Tax Invoice
+              <span class="material-icons-round" style="font-size:12px;">visibility</span> View Customer Invoice
             </button>
           ` : ''}
         </div>
@@ -1299,17 +1321,22 @@ export async function openMaterialModal(order = null, openWithInvoiceImport = fa
         return;
       }
 
-      catalogDropdown.innerHTML = matches.map(m => `
-        <div class="bom-catalog-item" data-name="${escapeHtml(m.name)}" data-cost="${escapeHtml(m.wholesale_unit_cost || 0)}">
+      catalogDropdown.innerHTML = matches.map(m => {
+        const wCost = m.wholesale_unit_cost || 0;
+        const sellPrice = calculateSellingUnitPrice(wCost);
+        return `
+        <div class="bom-catalog-item" data-name="${escapeHtml(m.name)}" data-cost="${escapeHtml(wCost)}">
           <div>
             <strong style="color:var(--text-primary); display:block;">${escapeHtml(m.name)}</strong>
             <span style="font-size:0.75rem; color:var(--text-tertiary);">${escapeHtml(m.category)}</span>
           </div>
-          <div style="font-size:0.8rem; font-weight:600; color:var(--accent-purple);">
-            ₹${(m.wholesale_unit_cost || 0).toFixed(2)}
+          <div style="text-align:right; font-size:0.78rem;">
+            <div style="font-weight:600; color:var(--accent-purple);">Wholesale: ₹${wCost.toFixed(2)}</div>
+            <div style="font-size:0.72rem; color:#10b981;">Sell (25%): ₹${sellPrice}</div>
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
 
       catalogDropdown.classList.remove('hidden');
     });
@@ -1565,20 +1592,31 @@ export async function openCreateLotModal(orderIds = []) {
   document.getElementById('modal-cancel').onclick = () => overlay.classList.add('hidden');
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 
+  let isCreatingLot = false;
   document.getElementById('btn-confirm-create-lot').onclick = async () => {
+    if (isCreatingLot) return;
+    const createBtn = document.getElementById('btn-confirm-create-lot');
     const form = document.getElementById('create-lot-form');
     const formData = new FormData(form);
-    const lotId = formData.get('lotId')?.trim().toUpperCase();
-    const wholesaler = formData.get('wholesaler')?.trim();
-    const porterCharge = parseFloat(formData.get('porterCharge')) || 0;
+    const lotId = formData.get('lotId')?.toString().trim().toUpperCase();
+    const date = formData.get('date')?.toString().trim() || getLocalDateString();
+    const wholesaler = formData.get('wholesaler')?.toString().trim();
+    const porterCharge = parseFloat(formData.get('porterCharge')?.toString() || '0') || 0;
 
     if (!lotId) {
       showToast('Please enter a valid LOT ID', 'error');
       return;
     }
+    if (porterCharge < 0) {
+      showToast('Porter delivery charge cannot be negative', 'error');
+      return;
+    }
+
+    isCreatingLot = true;
+    if (createBtn) createBtn.disabled = true;
 
     try {
-      await batchOrdersIntoLot(orderIds, lotId, porterCharge, wholesaler, 'Equal Split');
+      await batchOrdersIntoLot(orderIds, lotId, porterCharge, wholesaler, 'Equal Split', { date });
       showToast(`Successfully created ${lotId} with ${orderIds.length} numbered lists!`, 'success');
       overlay.classList.add('hidden');
 
@@ -1596,7 +1634,12 @@ export async function openCreateLotModal(orderIds = []) {
         openLotPdfModal(lotId);
       }, 200);
     } catch (err) {
-      showToast('Error creating lot: ' + err.message, 'error');
+      showToast('Error creating lot: ' + (err?.message || 'Unexpected error'), 'error');
+    } finally {
+      isCreatingLot = false;
+      if (createBtn && document.body.contains(createBtn)) {
+        createBtn.disabled = false;
+      }
     }
   };
 }
@@ -1650,19 +1693,34 @@ function openAssignExistingLotModal(orderIds, existingBatches) {
   document.getElementById('modal-cancel').onclick = () => overlay.classList.add('hidden');
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 
+  let isAssigningLot = false;
   document.getElementById('btn-confirm-assign-existing-lot').onclick = async () => {
+    if (isAssigningLot) return;
+    const assignBtn = document.getElementById('btn-confirm-assign-existing-lot');
     const chosenLot = document.getElementById('assign-existing-lot-select')?.value?.trim();
     if (!chosenLot) return;
 
-    await batchOrdersIntoLot(orderIds, chosenLot, null, null, null, { appendMode: true });
-    showToast(`Appended ${orderIds.length} order(s) to ${chosenLot}!`, 'success');
-    overlay.classList.add('hidden');
-    selectedOrderIds.clear();
-    updateBatchBar();
-    await loadMaterialOrders();
-    renderMaterialStats();
-    await updateBadges();
-    openLotPdfModal(chosenLot);
+    isAssigningLot = true;
+    if (assignBtn) assignBtn.disabled = true;
+
+    try {
+      await batchOrdersIntoLot(orderIds, chosenLot, null, null, null, { appendMode: true });
+      showToast(`Appended ${orderIds.length} order(s) to ${chosenLot}!`, 'success');
+      overlay.classList.add('hidden');
+      selectedOrderIds.clear();
+      updateBatchBar();
+      await loadMaterialOrders();
+      renderMaterialStats();
+      await updateBadges();
+      openLotPdfModal(chosenLot);
+    } catch (err) {
+      showToast('Error appending to lot: ' + (err?.message || 'Unexpected error'), 'error');
+    } finally {
+      isAssigningLot = false;
+      if (assignBtn && document.body.contains(assignBtn)) {
+        assignBtn.disabled = false;
+      }
+    }
   };
 }
 

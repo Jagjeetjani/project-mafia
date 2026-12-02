@@ -266,7 +266,7 @@ describe('Phase 3 — Project Recipes <-> Real Catalog Matching (MED-02)', () =>
     ].includes(name))).toBe(true);
   });
 
-  it('parseComponentsFromText uses findCatalogMatch and populates wholesale cost + gst_rate accurately', () => {
+  it('parseComponentsFromText uses findCatalogMatch and populates wholesale cost accurately without GST', () => {
     const parsed = parseComponentsFromText('ESP32 30-Pin Module x 2, 12V Solenoid Lock x 1', catalog);
     expect(parsed).toHaveLength(2);
 
@@ -274,7 +274,8 @@ describe('Phase 3 — Project Recipes <-> Real Catalog Matching (MED-02)', () =>
     const catalogEsp = findCatalogMatch('ESP32 30-Pin Module', catalog);
     expect(esp.quantity).toBe(2);
     expect(esp.wholesale_unit_cost).toBe(catalogEsp.wholesale_unit_cost);
-    expect(esp.gst_rate).toBe(catalogEsp.gst_rate > 1 ? catalogEsp.gst_rate / 100 : catalogEsp.gst_rate);
+    expect(esp.selling_unit_price).toBe(0);
+    expect('gst_rate' in esp).toBe(false);
 
     const lock = parsed[1];
     expect(lock.name).toBe('12V Solenoid Lock');

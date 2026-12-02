@@ -11,6 +11,7 @@ import {
   cloudDelete,
   cloudClear,
   cloudBulkSave,
+  cloudUpdatePaths,
   cloudGetAll,
   cloudGetById,
   subscribeToStore,
@@ -1123,11 +1124,11 @@ async function collectAndUnlinkRelatedRecords(storeName, targetRecord) {
       }
     }
   } else if (storeName === 'porterBatches') {
-    const lotId = targetRecord.lotId;
-    if (lotId && isStoreAllowedForSession('materialOrders')) {
+    const lotKey = normalizeLotKey(targetRecord.lotId);
+    if (lotKey && isStoreAllowedForSession('materialOrders')) {
       const mats = await getAll('materialOrders');
       for (const m of mats) {
-        if (m.batchId === lotId || m.lotId === lotId) {
+        if (normalizeLotKey(m.batchId) === lotKey || normalizeLotKey(m.lotId) === lotKey) {
           relatedRestores.push({
             storeName: 'materialOrders',
             id: m.id,
@@ -1150,10 +1151,10 @@ async function collectAndUnlinkRelatedRecords(storeName, targetRecord) {
         }
       }
     }
-    if (lotId && isStoreAllowedForSession('projectOrders')) {
+    if (lotKey && isStoreAllowedForSession('projectOrders')) {
       const projects = await getAll('projectOrders');
       for (const p of projects) {
-        if (p.batchId === lotId) {
+        if (normalizeLotKey(p.batchId) === lotKey) {
           relatedRestores.push({
             storeName: 'projectOrders',
             id: p.id,
@@ -1429,6 +1430,36 @@ export async function getProjectStats() {
   };
 }
 
+/**
+ * Build Set of stringified materialOrder IDs referenced by projectOrders.materialOrderId
+ * @param {Array<Record<string, any>>} [projectOrders]
+ * @returns {Set<string>}
+ */
+export function buildLinkedMaterialIdSet(projectOrders = []) {
+  return new Set(
+    (Array.isArray(projectOrders) ? projectOrders : [])
+      .map(p => p?.materialOrderId)
+      .filter(id => id !== undefined && id !== null && id !== '')
+      .map(id => String(id))
+  );
+}
+
+/**
+ * Identify internal Project procurement tickets in materialOrders so they are never
+ * double-counted as standalone retail component sales or separate customer orders.
+ * @param {Record<string, any>} order
+ * @param {Set<string> | Array<Record<string, any>>} [linkedMaterialIdsOrProjects]
+ * @returns {boolean}
+ */
+export function isProjectProcurementOrder(order, linkedMaterialIdsOrProjects = []) {
+  if (!order || typeof order !== 'object') return false;
+  if (order.orderType === 'Project Order' || Boolean(order.linkedProjectId)) return true;
+  const linkedSet = linkedMaterialIdsOrProjects instanceof Set
+    ? linkedMaterialIdsOrProjects
+    : buildLinkedMaterialIdSet(linkedMaterialIdsOrProjects);
+  return order.id !== undefined && order.id !== null && linkedSet.has(String(order.id));
+}
+
 export async function getMaterialStats() {
   const [orders, projectOrders] = await Promise.all([
     getAll('materialOrders'),
@@ -1439,17 +1470,8 @@ export async function getMaterialStats() {
 
   // Non-mutating read-time reconciliation: identify project procurement tickets even if
   // historical records lacked orderType='Project Order' or linkedProjectId (#25, #27, #28)
-  const linkedMaterialIdSet = new Set(
-    projectOrders
-      .map(p => p.materialOrderId)
-      .filter(id => id !== undefined && id !== null && id !== '')
-      .map(id => String(id))
-  );
-
-  const isProcurementOrder = (o) =>
-    o.orderType === 'Project Order' ||
-    Boolean(o.linkedProjectId) ||
-    linkedMaterialIdSet.has(String(o.id));
+  const linkedMaterialIdSet = buildLinkedMaterialIdSet(projectOrders);
+  const isProcurementOrder = (/** @type {Record<string, any>} */ o) => isProjectProcurementOrder(o, linkedMaterialIdSet);
 
   // Separate Direct Component Sales (Stream B) from Project Procurement Tickets (Stream A)
   const directSales = orders.filter(o => !isProcurementOrder(o));
@@ -1571,6 +1593,184 @@ export async function importData(jsonData) {
 
 // === Porter Batches & Dynamic Cost Allocation ===
 
+function normalizeLotKey(rawLotId) {
+  return String(rawLotId || '').trim().toUpperCase();
+}
+
+export function normalizeLotId(rawLotId) {
+  const clean = normalizeLotKey(rawLotId);
+  if (!clean) {
+    throw new Error('LOT ID is required');
+  }
+  if (/[.#$[\]/\\]/.test(clean)) {
+    throw new Error('LOT ID cannot contain special path characters (. # $ [ ] / \\)');
+  }
+  return clean;
+}
+
+async function applyUpdatedRecordLocally(storeName, record) {
+  bumpStoreVersion(storeName);
+  const items = memoryCache.get(storeName) || [];
+  const idx = items.findIndex(i => idsEqual(i.id, record.id));
+  if (idx !== -1) {
+    items[idx] = record;
+  } else {
+    items.push(record);
+  }
+  memoryCache.set(storeName, items);
+  await saveToLocalStore(storeName, record);
+}
+
+/**
+ * Create or update a Porter Delivery Batch safely:
+ * - Rejects duplicate LOT IDs case-insensitively
+ * - Propagates LOT renames atomically across linked materialOrders and projectOrders
+ * - Preserves list numbers and recalculates Porter split allocations
+ * @param {Record<string, any>} batchInput
+ */
+export async function savePorterBatch(batchInput) {
+  await ensureStoreReady('porterBatches', true);
+  if (isStoreAllowedForSession('materialOrders')) {
+    await ensureStoreReady('materialOrders', true);
+  }
+  if (isStoreAllowedForSession('projectOrders')) {
+    await ensureStoreReady('projectOrders', true);
+  }
+
+  const nextLotId = normalizeLotId(batchInput?.lotId);
+  const parsedCharge = parseFloat(String(batchInput?.totalPorterCharge ?? 0)) || 0;
+  if (parsedCharge < 0) {
+    throw new Error('Total Porter charge cannot be negative');
+  }
+  const totalPorterCharge = round2(parsedCharge);
+
+  const isEdit = batchInput?.id !== undefined && batchInput?.id !== null && String(batchInput.id).trim() !== '';
+  const allBatches = await getAll('porterBatches');
+  const duplicate = allBatches.find(
+    b => (!isEdit || !idsEqual(b.id, batchInput.id)) && normalizeLotKey(b.lotId) === nextLotId
+  );
+  if (duplicate) {
+    throw new Error(`LOT ID "${nextLotId}" already exists`);
+  }
+
+  if (!isEdit) {
+    const newBatch = {
+      ...batchInput,
+      lotId: nextLotId,
+      totalPorterCharge,
+      ordersCount: 0,
+      totalWholesaleCost: 0,
+      deliveryCostPerOrder: 0
+    };
+    const newId = await add('porterBatches', newBatch);
+    await syncPorterBatchAllocation(nextLotId);
+    return await getById('porterBatches', newId);
+  }
+
+  const existingBatch = await getById('porterBatches', batchInput.id);
+  if (!existingBatch) {
+    throw new Error('Delivery batch not found');
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextBatch = {
+    ...existingBatch,
+    ...batchInput,
+    id: existingBatch.id,
+    displayId: existingBatch.displayId ?? batchInput.displayId ?? existingBatch.id,
+    lotId: nextLotId,
+    totalPorterCharge,
+    ordersCount: existingBatch.ordersCount || 0,
+    totalWholesaleCost: existingBatch.totalWholesaleCost || 0,
+    deliveryCostPerOrder: existingBatch.deliveryCostPerOrder || 0,
+    updatedAt: nowIso
+  };
+
+  const oldLotKey = normalizeLotKey(existingBatch.lotId);
+  const lotRenamed = Boolean(oldLotKey && oldLotKey !== nextLotId);
+
+  if (!lotRenamed) {
+    await update('porterBatches', nextBatch);
+    await syncPorterBatchAllocation(nextLotId);
+    return await getById('porterBatches', existingBatch.id);
+  }
+
+  const updatedMaterials = [];
+  if (isStoreAllowedForSession('materialOrders')) {
+    const allMaterials = await getAll('materialOrders');
+    for (const mat of allMaterials) {
+      if (normalizeLotKey(mat.batchId) === oldLotKey || normalizeLotKey(mat.lotId) === oldLotKey) {
+        const cloned = JSON.parse(JSON.stringify(mat));
+        cloned.batchId = nextLotId;
+        cloned.lotId = nextLotId;
+        cloned.updatedAt = nowIso;
+        updatedMaterials.push(cloned);
+      }
+    }
+  }
+
+  const linkedMaterialIds = new Set(updatedMaterials.map(m => String(m.id)));
+  const updatedProjects = [];
+  if (isStoreAllowedForSession('projectOrders')) {
+    const allProjects = await getAll('projectOrders');
+    for (const proj of allProjects) {
+      const currentProjLotKey = normalizeLotKey(proj.batchId);
+      const matchesOldLot = currentProjLotKey === oldLotKey;
+      const matchesLinkedMaterial =
+        proj.materialOrderId !== undefined &&
+        proj.materialOrderId !== null &&
+        linkedMaterialIds.has(String(proj.materialOrderId)) &&
+        (!currentProjLotKey || currentProjLotKey === oldLotKey);
+
+      if (matchesOldLot || matchesLinkedMaterial) {
+        const cloned = JSON.parse(JSON.stringify(proj));
+        cloned.batchId = nextLotId;
+        cloned.updatedAt = nowIso;
+        updatedProjects.push(cloned);
+      }
+    }
+  }
+
+  /** @type {Record<string, any>} */
+  const updates = {
+    [`porterBatches/${nextBatch.id}`]: nextBatch
+  };
+  for (const m of updatedMaterials) {
+    updates[`materialOrders/${m.id}`] = m;
+  }
+  for (const p of updatedProjects) {
+    updates[`projectOrders/${p.id}`] = p;
+  }
+
+  try {
+    await cloudUpdatePaths(updates);
+    await applyUpdatedRecordLocally('porterBatches', nextBatch);
+    await syncDerivedPublicIndexes('porterBatches', nextBatch, false);
+    for (const m of updatedMaterials) {
+      await applyUpdatedRecordLocally('materialOrders', m);
+      await syncDerivedPublicIndexes('materialOrders', m, false);
+    }
+    for (const p of updatedProjects) {
+      await applyUpdatedRecordLocally('projectOrders', p);
+      await syncDerivedPublicIndexes('projectOrders', p, false);
+    }
+  } catch (err) {
+    if (isPermanentCloudError(err)) {
+      throw err;
+    }
+    await update('porterBatches', nextBatch);
+    for (const m of updatedMaterials) {
+      await update('materialOrders', m);
+    }
+    for (const p of updatedProjects) {
+      await update('projectOrders', p);
+    }
+  }
+
+  await syncPorterBatchAllocation(nextLotId);
+  return await getById('porterBatches', existingBatch.id);
+}
+
 export async function getPorterBatches() {
   const batches = await getAll('porterBatches');
   return batches.sort((a, b) => (b.lotId || '').localeCompare(a.lotId || ''));
@@ -1681,32 +1881,6 @@ export async function linkProjectToMaterial(projectId, materialOrderId, miscExpe
   await update('materialOrders', material);
 
   return project;
-}
-
-export async function resetProjectOrdersToSeed(seedOrders) {
-  await clearStore('projectOrders');
-  const items = JSON.parse(JSON.stringify(seedOrders));
-  for (let i = 0; i < items.length; i++) {
-    items[i].id = items[i].id ?? (i + 1);
-    items[i].displayId = items[i].displayId ?? items[i].id;
-  }
-  await bulkSaveToLocalStore('projectOrders', items);
-  await cloudBulkSave('projectOrders', items);
-  memoryCache.set('projectOrders', items);
-  return items.length;
-}
-
-export async function resetMaterialOrdersToSeed(seedOrders) {
-  await clearStore('materialOrders');
-  const items = JSON.parse(JSON.stringify(seedOrders));
-  for (let i = 0; i < items.length; i++) {
-    items[i].id = items[i].id ?? (i + 1);
-    items[i].displayId = items[i].displayId ?? items[i].id;
-  }
-  await bulkSaveToLocalStore('materialOrders', items);
-  await cloudBulkSave('materialOrders', items);
-  memoryCache.set('materialOrders', items);
-  return items.length;
 }
 
 // === Project Recipes & Bill of Materials (BOM) ===
@@ -1969,12 +2143,16 @@ export async function batchOrdersIntoLot(
   options = {}
 ) {
   if (!orderIds || !orderIds.length || !lotId) return 0;
+  const cleanLotId = normalizeLotId(lotId);
+  if (porterCharge !== null && porterCharge !== undefined && (parseFloat(porterCharge) || 0) < 0) {
+    throw new Error('Porter charge cannot be negative');
+  }
+
   await Promise.all([
     ensureStoreReady('materialOrders', true),
     ensureStoreReady('porterBatches', true)
   ]);
 
-  const cleanLotId = String(lotId).trim();
   const targetKey = cleanLotId.toUpperCase();
   const [existingBatches, allMaterials] = await Promise.all([
     getAll('porterBatches'),
@@ -2054,7 +2232,7 @@ export async function batchOrdersIntoLot(
     }
   }
 
-  const now = getLocalDateString();
+  const now = (options?.date && String(options.date).trim()) || getLocalDateString();
 
   if (!batch) {
     await add('porterBatches', {
@@ -2096,8 +2274,12 @@ export async function getLotPacketData(lotId) {
     getCatalog()
   ]);
 
-  const batch = batches.find(b => b.lotId === lotId) || {
-    lotId,
+  const targetKey = normalizeLotKey(lotId);
+  const matchedBatch = batches.find(b => normalizeLotKey(b.lotId) === targetKey);
+  const canonicalLotId = matchedBatch?.lotId || String(lotId || '').trim();
+
+  const batch = matchedBatch || {
+    lotId: canonicalLotId,
     date: getLocalDateString(),
     wholesaler: 'Rajindra Electronics',
     totalPorterCharge: 0,
@@ -2105,8 +2287,11 @@ export async function getLotPacketData(lotId) {
     deliveryStatus: 'Pending'
   };
 
-  // Find all material orders in this lot
-  const lotMaterials = allMaterials.filter(m => m.batchId === lotId || m.lotId === lotId);
+  // Find all material orders in this lot (case-insensitive match)
+  const lotMaterials = allMaterials.filter(m =>
+    normalizeLotKey(m.batchId) === targetKey ||
+    normalizeLotKey(m.lotId) === targetKey
+  );
 
   // Sort orders by lotListNumber (or order id)
   lotMaterials.sort((a, b) => (parseInt(a.lotListNumber, 10) || 999) - (parseInt(b.lotListNumber, 10) || 999));
@@ -2351,7 +2536,8 @@ export async function syncProjectTask(project) {
  */
 export async function updateTaskStatus(taskId, status, deliverableLink = '', workerNotes = '') {
   const role = getSessionRole();
-  if (role === 'worker' && status === 'completed') {
+  const normalizedNextStatus = String(status || '').trim().toLowerCase();
+  if (role === 'worker' && normalizedNextStatus === 'completed') {
     throw new Error('Unauthorized: Only administrators can mark tasks completed');
   }
   const task = await getById('workTasks', taskId);
@@ -2359,10 +2545,21 @@ export async function updateTaskStatus(taskId, status, deliverableLink = '', wor
   if (role === 'worker' && !isOwnedBySessionWorker(task, 'assignedToId', 'assignedAuthUid')) {
     throw new Error('Unauthorized: Task is not assigned to your account');
   }
+  if (role === 'worker' && String(task.status || '').trim().toLowerCase() === 'completed') {
+    throw new Error('Unauthorized: Completed tasks are locked and can only be modified by administrators');
+  }
+  const allowedStatuses = role === 'worker'
+    ? ['assigned', 'in_progress', 'review']
+    : ['assigned', 'in_progress', 'review', 'completed'];
+  if (!allowedStatuses.includes(normalizedNextStatus)) {
+    throw new Error(`Invalid task status: ${status}`);
+  }
 
-  task.status = status;
+  task.status = normalizedNextStatus;
   if (deliverableLink) task.deliverableLink = deliverableLink;
-  if (workerNotes) task.workerNotes = workerNotes;
+  if (workerNotes !== undefined && workerNotes !== null && String(workerNotes).trim() !== '') {
+    task.workerNotes = String(workerNotes).trim();
+  }
   task.updatedAt = new Date().toISOString();
 
   await update('workTasks', task);

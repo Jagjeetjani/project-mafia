@@ -4,8 +4,7 @@
  * Enhanced with Role-Based Access Control (RBAC), Work Portal & Delegation
  */
 import {
-  initDB, getAll, bulkAdd, count, clearStore, update,
-  resetProjectOrdersToSeed, resetMaterialOrdersToSeed,
+  initDB, getAll, bulkAdd, count, update,
   clearSensitiveSessionData, isStoreCloudVerified
 } from './db.js';
 import { isCloudConnected, cloudGetPath } from './firebase.js';
@@ -198,42 +197,19 @@ document.addEventListener('DOMContentLoaded', async () => {
 /**
  * Seed database if completely empty in cloud
  */
+/**
+ * Reconcile linked batch metadata on verified live operational records.
+ * Historical sample fixtures are intentionally never imported or bundled in production.
+ */
 async function checkAndSeedDatabase() {
-  // Never seed business stores offline if cloud verification failed — prevents corrupting/duplicating data
+  // Never mutate business stores offline if cloud verification failed
   if (!isStoreCloudVerified('projectOrders') || !isStoreCloudVerified('materialOrders')) {
-    console.warn('Skipping automatic business DB seeding because Firebase cloud verification did not succeed.');
     return;
   }
 
-  // Never seed sample orders automatically after fresh-start cleanup or if catalog is already initialized
-  const [freshStartFlag, catalogCount] = await Promise.all([
-    cloudGetPath('system/freshStart', { allowNull: true }).catch(() => null),
-    count('catalog').catch(() => 0)
-  ]);
-  if (freshStartFlag === true || catalogCount > 0) {
-    return;
-  }
-
-  const pCount = await count('projectOrders');
-  const mCount = await count('materialOrders');
-  const bCount = await count('porterBatches');
-
-  // Only seed if cloud database is completely empty
-  if (pCount === 0 && mCount === 0) {
-    console.log('Seeding initial business records to Firebase Cloud...');
-    const { seedProjectOrders, seedMaterialOrders } = await import('./seedData.js');
-    await bulkAdd('projectOrders', JSON.parse(JSON.stringify(seedProjectOrders)));
-    await bulkAdd('materialOrders', JSON.parse(JSON.stringify(seedMaterialOrders)));
-    await syncCustomerDirectory(true);
-  }
-
-  // Seed Porter Batches if empty and cloud-verified
-  if (bCount === 0 && isStoreCloudVerified('porterBatches')) {
-    const { seedPorterBatches } = await import('./seedData.js');
-    if (seedPorterBatches && seedPorterBatches.length > 0) {
-      console.log('Seeding initial Porter Batches to Firebase Cloud...');
-      await bulkAdd('porterBatches', JSON.parse(JSON.stringify(seedPorterBatches)));
-    }
+  const freshStartFlag = await cloudGetPath('system/freshStart', { allowNull: true }).catch(() => null);
+  if (freshStartFlag === true) {
+    // Proceed only with safe live batch metadata reconciliation; never auto-seed historical fixtures
   }
 
   // Ensure project orders carry batchId & lotListNumber if linked material order has it
@@ -287,20 +263,20 @@ function setupCloudSyncPill() {
 }
 
 /**
- * Ensure customer directory contains all contacts from project and material orders
+ * Ensure customer directory contains all contacts from live project and material orders
  */
-export async function syncCustomerDirectory(forceReset = false) {
-  if (forceReset) {
-    await clearStore('customers');
-  }
-  const existingCustomers = await getAll('customers');
+export async function syncCustomerDirectory() {
+  const [existingCustomers, projectOrders, materialOrders] = await Promise.all([
+    getAll('customers'),
+    getAll('projectOrders'),
+    getAll('materialOrders')
+  ]);
   const customerMap = new Map();
   existingCustomers.forEach(c => customerMap.set(c.name?.toLowerCase(), c));
 
-  const { seedProjectOrders, seedMaterialOrders } = await import('./seedData.js');
   const newCustomers = [];
 
-  seedProjectOrders.forEach(order => {
+  projectOrders.forEach(order => {
     const cleanName = cleanCustomerName(order.name);
     if (cleanName && !customerMap.has(cleanName.toLowerCase())) {
       const c = {
@@ -308,14 +284,14 @@ export async function syncCustomerDirectory(forceReset = false) {
         phone: order.phone || '',
         email: '',
         address: '',
-        notes: `Project: ${order.projectName}`,
+        notes: `Project: ${order.projectName || ''}`,
       };
       customerMap.set(cleanName.toLowerCase(), c);
       newCustomers.push(c);
     }
   });
 
-  seedMaterialOrders.forEach(order => {
+  materialOrders.forEach(order => {
     const cleanName = cleanCustomerName(order.customerName);
     if (cleanName && !customerMap.has(cleanName.toLowerCase())) {
       const c = {
@@ -323,7 +299,7 @@ export async function syncCustomerDirectory(forceReset = false) {
         phone: order.contactNo || '',
         email: '',
         address: '',
-        notes: `Material: ${order.materialItem}`,
+        notes: `Material: ${order.materialItem || ''}`,
       };
       customerMap.set(cleanName.toLowerCase(), c);
       newCustomers.push(c);
@@ -333,20 +309,6 @@ export async function syncCustomerDirectory(forceReset = false) {
   if (newCustomers.length > 0) {
     await bulkAdd('customers', newCustomers);
   }
-}
-
-/**
- * 1-Click Complete Force Sync from Verified Seed Data
- */
-export async function forceSyncPreloadedData() {
-  const { seedProjectOrders, seedMaterialOrders } = await import('./seedData.js');
-  await resetProjectOrdersToSeed(seedProjectOrders);
-  await resetMaterialOrdersToSeed(seedMaterialOrders);
-  await syncCustomerDirectory();
-  localStorage.setItem('pm_verified_33_orders', 'true');
-  localStorage.setItem('pm_verified_40_materials', 'true');
-  await updateSidebarBadges();
-  showToast('Verified all 33 Projects & 40 Material Orders from spreadsheets!', 'success');
 }
 
 /**
@@ -1176,7 +1138,7 @@ function setupKeyboardShortcuts() {
       if (search) search.blur();
 
       const overlay = document.getElementById('modal-overlay');
-      if (overlay && !overlay.classList.contains('hidden')) {
+      if (!document.getElementById('submodal-overlay') && overlay && !overlay.classList.contains('hidden')) {
         closeModalOverlay();
       }
 

@@ -475,7 +475,13 @@ function bindWorkEvents() {
     if (updateBtn) {
       const id = normalizeId(updateBtn.dataset.id);
       const task = currentTasks.find(t => idsEqual(t.id, id));
-      if (task) openSubmitDeliverableModal(task);
+      if (task) {
+        if (String(task.status || '').toLowerCase() === 'completed') {
+          openCompletedTaskModal(task);
+        } else {
+          openSubmitDeliverableModal(task);
+        }
+      }
       return;
     }
 
@@ -820,9 +826,86 @@ export async function openTeamExpensesModal(filterWorkerId = null) {
 }
 
 /**
+ * Read-Only View Modal for Completed & Approved Tasks
+ * Prevents workers from accidentally reverting completed work; Admins retain explicit correction path.
+ */
+function openCompletedTaskModal(task) {
+  const overlay = document.getElementById('modal-overlay');
+  const container = document.getElementById('modal-container');
+  if (!overlay || !container || !task) return;
+
+  const safeDeliverableUrl = task.deliverableLink ? sanitizeUrl(task.deliverableLink) : null;
+
+  container.innerHTML = `
+    <div class="modal-header">
+      <h2><span class="material-icons-round" style="color:var(--accent-green); vertical-align:middle;">verified</span> Completed Task Record</h2>
+      <button type="button" class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
+    </div>
+    <div class="modal-body">
+      <div style="background:var(--bg-tertiary); padding:12px; border-radius:var(--radius-md); margin-bottom:16px; border:1px solid rgba(16, 185, 129, 0.25);">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+          <div>
+            <strong style="color:var(--text-primary); font-size:0.95rem; display:block;">${escapeHtml(task.title)}</strong>
+            <span style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(task.type || 'Hardware')} • Assigned to ${escapeHtml(task.assignedToName || 'Team')}</span>
+          </div>
+          <span class="status-badge completed" style="flex-shrink:0;">Completed</span>
+        </div>
+      </div>
+
+      <div class="form-group" style="margin-bottom:14px;">
+        <label class="form-label">Submitted Deliverable</label>
+        ${task.deliverableLink ? (
+          safeDeliverableUrl
+            ? `<div style="padding:10px 12px; background:var(--bg-secondary); border:1px solid var(--border-primary); border-radius:var(--radius-sm); word-break:break-all;">
+                <a href="${escapeHtml(safeDeliverableUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary-light); text-decoration:underline;">${escapeHtml(task.deliverableLink)}</a>
+              </div>`
+            : `<div style="padding:10px 12px; color:var(--text-danger); font-size:0.82rem;">[Blocked unsafe link]</div>`
+        ) : '<div style="padding:10px 12px; color:var(--text-tertiary); font-size:0.82rem;">No deliverable link recorded.</div>'}
+      </div>
+
+      <div class="form-group" style="margin-bottom:12px;">
+        <label class="form-label">Worker Notes / Assembly Summary</label>
+        <div style="padding:10px 12px; background:var(--bg-secondary); border:1px solid var(--border-primary); border-radius:var(--radius-sm); font-size:0.84rem; color:var(--text-secondary); white-space:pre-wrap;">${escapeHtml(task.workerNotes || 'No notes recorded.')}</div>
+      </div>
+
+      <div style="font-size:0.74rem; color:var(--text-tertiary);">
+        This task is marked completed and locked from staff status changes.
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn-secondary" id="modal-cancel">Close</button>
+      ${isAdmin() ? `
+        <button type="button" class="btn-primary" id="btn-admin-edit-completed-task">
+          <span class="material-icons-round">edit</span>
+          <span>Admin: Reopen / Edit</span>
+        </button>
+      ` : ''}
+    </div>
+  `;
+
+  overlay.classList.remove('hidden');
+
+  const closeFn = () => overlay.classList.add('hidden');
+  document.getElementById('modal-close')?.addEventListener('click', closeFn);
+  document.getElementById('modal-cancel')?.addEventListener('click', closeFn);
+  overlay.onclick = (e) => { if (e.target === overlay) closeFn(); };
+
+  if (isAdmin()) {
+    document.getElementById('btn-admin-edit-completed-task')?.addEventListener('click', () => {
+      openTaskModal(task);
+    });
+  }
+}
+
+/**
  * Worker / Admin Submit Deliverable & Update Status Modal
  */
 function openSubmitDeliverableModal(task) {
+  if (String(task?.status || '').toLowerCase() === 'completed') {
+    openCompletedTaskModal(task);
+    return;
+  }
+
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
@@ -830,7 +913,7 @@ function openSubmitDeliverableModal(task) {
   container.innerHTML = `
     <div class="modal-header">
       <h2><span class="material-icons-round" style="color:var(--accent-primary-light); vertical-align:middle;">upload_file</span> Update Task Deliverable</h2>
-      <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
+      <button type="button" class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
     </div>
     <form id="submit-deliverable-form">
       <div class="modal-body">
@@ -841,9 +924,9 @@ function openSubmitDeliverableModal(task) {
 
         <div class="form-group" style="margin-bottom:14px;">
           <label class="form-label">Deliverable URL (Google Drive, GitHub repo, Video Demo)</label>
-          <input class="form-input" type="url" name="deliverableLink" value="${escapeHtml(task.deliverableLink || '')}" placeholder="https://drive.google.com/... or https://github.com/..." required />
+          <input class="form-input" type="url" name="deliverableLink" value="${escapeHtml(task.deliverableLink || '')}" placeholder="https://drive.google.com/... or https://github.com/..." />
           <div style="font-size:0.7rem; color:var(--text-tertiary); margin-top:3px;">
-            Paste shareable link to completed code, CAD files, report documents, or testing videos.
+            Required when submitting Ready for Review; optional while In Progress.
           </div>
         </div>
 
@@ -863,7 +946,7 @@ function openSubmitDeliverableModal(task) {
       </div>
       <div class="modal-footer">
         <button type="button" class="btn-secondary" id="modal-cancel">Cancel</button>
-        <button type="submit" class="btn-primary">
+        <button type="submit" class="btn-primary" id="btn-submit-deliverable">
           <span class="material-icons-round">save</span>
           <span>Submit Update</span>
         </button>
@@ -877,17 +960,31 @@ function openSubmitDeliverableModal(task) {
   document.getElementById('modal-close')?.addEventListener('click', closeFn);
   document.getElementById('modal-cancel')?.addEventListener('click', closeFn);
 
+  let isSubmitting = false;
   document.getElementById('submit-deliverable-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
+
     const form = e.target;
+    const submitBtn = document.getElementById('btn-submit-deliverable');
     const rawDeliverable = form.deliverableLink.value.trim();
-    const deliverableLink = sanitizeUrl(rawDeliverable);
-    if (!deliverableLink) {
-      showToast('Deliverable link must be a valid http:// or https:// URL', 'error');
+    const status = form.status.value;
+
+    let deliverableLink = '';
+    if (rawDeliverable) {
+      deliverableLink = sanitizeUrl(rawDeliverable);
+      if (!deliverableLink) {
+        showToast('Deliverable link must be a valid http:// or https:// URL', 'error');
+        return;
+      }
+    } else if (status === 'review' || status === 'completed') {
+      showToast('Please provide a valid deliverable URL before submitting for review', 'error');
       return;
     }
+
     const workerNotes = form.workerNotes.value.trim();
-    const status = form.status.value;
+    isSubmitting = true;
+    if (submitBtn) submitBtn.disabled = true;
 
     try {
       await updateTaskStatus(task.id, status, deliverableLink, workerNotes);
@@ -895,7 +992,12 @@ function openSubmitDeliverableModal(task) {
       closeFn();
       await loadTasks();
     } catch (err) {
-      showToast('Error updating work: ' + err.message, 'error');
+      showToast('Error updating work: ' + (err?.message || 'Unexpected error'), 'error');
+    } finally {
+      isSubmitting = false;
+      if (submitBtn && document.body.contains(submitBtn)) {
+        submitBtn.disabled = false;
+      }
     }
   });
 }

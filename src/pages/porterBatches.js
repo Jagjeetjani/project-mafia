@@ -2,13 +2,27 @@
  * Porter Delivery Batches & Allocation Page
  * Matches user's exact spreadsheet for batching wholesaler deliveries & dynamic per-order cost division
  */
-import { getPorterBatches, add, update, remove, restoreFromTrash, syncPorterBatchAllocation, count } from '../db.js';
+import { getPorterBatches, savePorterBatch, remove, restoreFromTrash, syncPorterBatchAllocation, count } from '../db.js';
 import { formatCurrency, formatDate, showToast, showConfirm, showUndoToast, formatDateForInput, escapeHtml, normalizeId, idsEqual, isAlreadyBound, getLocalDateString } from '../utils.js';
 import { isAdmin } from '../auth.js';
 
 let currentBatches = [];
+let allLoadedBatches = [];
 let searchQuery = '';
 let statusFilter = '';
+
+function computeNextLotId(batches = []) {
+  let maxNum = 0;
+  for (const b of batches) {
+    const match = String(b?.lotId || '').trim().match(/^LOT-(\d+)$/i);
+    if (match) {
+      const n = parseInt(match[1], 10);
+      if (!isNaN(n) && n > maxNum) maxNum = n;
+    }
+  }
+  const nextNum = Math.max(maxNum + 1, batches.length + 1);
+  return `LOT-${String(nextNum).padStart(2, '0')}`;
+}
 
 export function renderPorterBatches() {
   return `
@@ -76,6 +90,7 @@ export async function initPorterBatches() {
 
 async function loadBatches() {
   const allBatches = await getPorterBatches();
+  allLoadedBatches = allBatches;
 
   currentBatches = allBatches.filter(b => {
     const matchesSearch = !searchQuery ||
@@ -301,6 +316,8 @@ export function openBatchModal(batch = null) {
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
 
+  const defaultLotId = batch?.lotId || computeNextLotId(allLoadedBatches.length ? allLoadedBatches : currentBatches);
+
   container.innerHTML = `
     <div class="modal-header">
       <h2>${isEdit ? 'Edit Porter Delivery Batch' : 'New Porter Delivery Batch'}</h2>
@@ -312,7 +329,7 @@ export function openBatchModal(batch = null) {
       <form id="batch-form" class="form-grid">
         <div class="form-group">
           <label class="form-label">LOT ID * (e.g. LOT-08)</label>
-          <input class="form-input" type="text" name="lotId" value="${escapeHtml(batch?.lotId || 'LOT-' + String(currentBatches.length + 1).padStart(2, '0'))}" required />
+          <input class="form-input" type="text" name="lotId" id="modal-batch-lot-id" value="${escapeHtml(defaultLotId)}" required />
         </div>
         <div class="form-group">
           <label class="form-label">Delivery Date</label>
@@ -358,47 +375,68 @@ export function openBatchModal(batch = null) {
 
   overlay.classList.remove('hidden');
 
+  const lotIdInput = /** @type {HTMLInputElement | null} */ (document.getElementById('modal-batch-lot-id'));
+  if (!isEdit && lotIdInput) {
+    lotIdInput.addEventListener('input', () => {
+      lotIdInput.dataset.userEdited = 'true';
+    });
+    getPorterBatches()
+      .then((allBatches) => {
+        allLoadedBatches = allBatches;
+        if (document.body.contains(lotIdInput) && lotIdInput.dataset.userEdited !== 'true') {
+          lotIdInput.value = computeNextLotId(allBatches);
+        }
+      })
+      .catch(() => {});
+  }
+
   document.getElementById('modal-close').onclick = () => overlay.classList.add('hidden');
   document.getElementById('modal-cancel').onclick = () => overlay.classList.add('hidden');
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 
+  let isSaving = false;
   document.getElementById('modal-save').onclick = async () => {
+    if (isSaving) return;
+    const saveBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('modal-save'));
     const form = /** @type {HTMLFormElement | null} */ (document.getElementById('batch-form'));
     const formData = new FormData(form);
     /** @type {Record<string, any>} */
     const data = Object.fromEntries(formData);
+    data.lotId = String(data.lotId || '').trim().toUpperCase();
 
     if (!data.lotId) {
       showToast('Lot ID is required', 'error');
       return;
     }
 
-    data.totalPorterCharge = parseFloat(String(data.totalPorterCharge)) || 0;
+    const parsedPorter = parseFloat(String(data.totalPorterCharge));
+    if (isNaN(parsedPorter) || parsedPorter < 0) {
+      showToast('Total Porter charge must be 0 or greater', 'error');
+      return;
+    }
+    data.totalPorterCharge = parsedPorter;
+
+    if (isEdit) {
+      data.id = batch.id;
+      if (batch.displayId !== undefined) data.displayId = batch.displayId;
+    }
+
+    isSaving = true;
+    if (saveBtn) saveBtn.disabled = true;
 
     try {
-      if (isEdit) {
-        data.id = batch.id;
-        if (batch.displayId !== undefined) data.displayId = batch.displayId;
-        data.ordersCount = batch.ordersCount || 0;
-        data.totalWholesaleCost = batch.totalWholesaleCost || 0;
-        data.deliveryCostPerOrder = batch.deliveryCostPerOrder || 0;
-        await update('porterBatches', data);
-        await syncPorterBatchAllocation(data.lotId);
-        showToast('Batch updated and split applied!');
-      } else {
-        data.ordersCount = 0;
-        data.totalWholesaleCost = 0;
-        data.deliveryCostPerOrder = 0;
-        await add('porterBatches', data);
-        await syncPorterBatchAllocation(data.lotId);
-        showToast('Delivery Batch created!');
-      }
-
+      await savePorterBatch(data);
+      showToast(isEdit ? 'Batch updated and linked orders synced!' : 'Delivery Batch created!', 'success');
       overlay.classList.add('hidden');
       await loadBatches();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast('Error saving batch: ' + msg, 'error');
+    } finally {
+      isSaving = false;
+      if (saveBtn && document.body.contains(saveBtn)) {
+        saveBtn.disabled = false;
+      }
     }
   };
 }

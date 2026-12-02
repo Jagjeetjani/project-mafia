@@ -105,7 +105,6 @@ import {
   settleStaffExpense, getMaterialStats, getDashboardStats, resetDbStateForTests
 } from '../src/db.js';
 import { renderDashboard, initDashboard } from '../src/pages/dashboard.js';
-import { seedProjectOrders, seedMaterialOrders } from '../src/seedData.js';
 
 describe('Phase 2 — Worker Task & Expense Sync (HIGH-08)', () => {
   beforeEach(() => {
@@ -217,32 +216,29 @@ describe('Phase 2 — Dashboard Accounting, Read-Time Reconciliation & Seed Clea
     document.body.innerHTML = `<div id="app"></div>`;
   });
 
-  it('cleans historical anomalies in seedData (#25, #26, #27, #28) without losing legitimate retail orders', () => {
-    const m25 = seedMaterialOrders.find(m => m.id === 25);
-    const m26 = seedMaterialOrders.find(m => m.id === 26);
-    const m27 = seedMaterialOrders.find(m => m.id === 27);
-    const m28 = seedMaterialOrders.find(m => m.id === 28);
+  it('reconciles synthetic project-linked procurement anomalies without losing legitimate retail orders', async () => {
+    await initDB(['projectOrders', 'materialOrders', 'assignmentOrders', 'staffExpenses']);
 
-    expect(m25.orderType).toBe('Project Order');
-    expect(m25.linkedProjectId).toBe(9);
-    expect(m25.netProfit).toBe(0);
+    const syntheticProjects = [
+      { id: 901, name: 'Test Client Alpha', projectName: 'Solar Bot', payment: 2400, materialCost: 1100, profit: 1300, materialOrderId: 925, status: 'Pending' },
+      { id: 902, name: 'Test Client Beta', projectName: 'Line Follower', payment: 1800, materialCost: 700, profit: 1100, materialOrderId: 927, status: 'Completed' },
+    ];
+    const syntheticMaterials = [
+      { id: 925, customerName: 'Test Client Alpha', materialItem: 'Solar Kit', orderType: 'Project Order', linkedProjectId: 901, totalPrice: 0, makingCost: 500, porterCharge: 50, netProfit: 0 },
+      { id: 926, customerName: 'Test Client Gamma', materialItem: 'Sensor Pack', orderType: 'Material Order', totalPrice: 805, makingCost: 600, porterCharge: 31.14, netProfit: 173.86 },
+      { id: 927, customerName: 'Test Client Beta', materialItem: 'Chassis Set', orderType: 'Project Order', linkedProjectId: 902, totalPrice: 0, makingCost: 300, porterCharge: 20, netProfit: 0 },
+    ];
 
-    expect(typeof m26.totalPrice).toBe('number');
-    expect(m26.totalPrice).toBe(805);
-    expect(m26.netProfit).toBe(173.86);
+    for (const p of syntheticProjects) await add('projectOrders', p);
+    for (const m of syntheticMaterials) await add('materialOrders', m);
 
-    expect(m27.orderType).toBe('Project Order');
-    expect(m27.linkedProjectId).toBe(12);
-    expect(m27.netProfit).toBe(0);
+    const mStats = await getMaterialStats();
+    expect(mStats.directSalesCount).toBe(1);
+    expect(mStats.totalRevenue).toBeCloseTo(805, 2);
+    expect(mStats.totalProfit).toBeCloseTo(173.86, 2);
 
-    expect(m28.orderType).toBe('Project Order');
-    expect(m28.linkedProjectId).toBe(13);
-    expect(m28.netProfit).toBe(0);
-
-    // Ensure project #9, #12, #13 exist matching those foreign keys
-    expect(seedProjectOrders.some(p => p.id === 9 && p.materialOrderId === 25)).toBe(true);
-    expect(seedProjectOrders.some(p => p.id === 12 && p.materialOrderId === 27)).toBe(true);
-    expect(seedProjectOrders.some(p => p.id === 13 && p.materialOrderId === 28)).toBe(true);
+    const dStats = await getDashboardStats();
+    expect(dStats.combinedRevenue).toBeCloseTo(2400 + 1800 + 805, 2);
   });
 
   it('reconciles legacy unlinked procurement rows at read time, includes assignments, deducts settled general overhead, and fixes dashboard charts', async () => {

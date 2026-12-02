@@ -18,6 +18,7 @@ import {
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
 import { navigate } from '../main.js';
+import { calculateSellingUnitPrice } from '../invoiceCalculator.js';
 
 let currentOrders = [];
 let currentPage = 1;
@@ -958,17 +959,22 @@ export async function openProjectModal(order = null) {
       return;
     }
 
-    bomDropdown.innerHTML = matches.map(m => `
-      <div class="bom-catalog-item" data-name="${escapeHtml(m.name)}" data-cost="${escapeHtml(m.wholesale_unit_cost || 0)}">
+    bomDropdown.innerHTML = matches.map(m => {
+      const wCost = m.wholesale_unit_cost || 0;
+      const quotePrice = calculateSellingUnitPrice(wCost);
+      return `
+      <div class="bom-catalog-item" data-name="${escapeHtml(m.name)}" data-cost="${escapeHtml(wCost)}">
         <div>
           <strong style="color:var(--text-primary); display:block;">${escapeHtml(m.name)}</strong>
           <span style="font-size:0.75rem; color:var(--text-tertiary);">${escapeHtml(m.category)}</span>
         </div>
-        <div style="font-size:0.8rem; font-weight:600; color:var(--accent-purple);">
-          ₹${(m.wholesale_unit_cost || 0).toFixed(2)}
+        <div style="text-align:right; font-size:0.78rem;">
+          <div style="font-weight:600; color:var(--accent-purple);">Wholesale: ₹${wCost.toFixed(2)}</div>
+          <div style="font-size:0.72rem; color:#10b981;">25% Quote: ₹${quotePrice}</div>
         </div>
       </div>
-    `).join('');
+    `;
+    }).join('');
 
     bomDropdown.classList.remove('hidden');
   });
