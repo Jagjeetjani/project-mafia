@@ -1305,4 +1305,146 @@ describe('Phase A Final Fixes — Issues 1–4 Regression Suite', () => {
       firebaseModule.cloudSave.mockImplementation(origCloudSave);
     }
   });
+
+  it('Pre-release Micro-Fix: normalizes top-level legacy discount & round_off cleanly while preserving nested precedence, explicit zeroes, and archived GST totals', () => {
+    const baseLegacyGst = {
+      id: 'inv_legacy_flat_fallback',
+      pricingModel: 'gst_legacy',
+      isHistoricalGst: true,
+      items: [
+        {
+          name: 'Arduino Uno R3',
+          quantity: 2,
+          wholesale_unit_cost: 300,
+          unit_price_excl_tax: 400,
+          gst_rate: 0.18,
+          unit_price_incl_gst: 472,
+          line_gst: 144,
+          line_total: 944,
+          wholesale_total: 600,
+          gross_profit: 344
+        }
+      ],
+      customer: {
+        subtotal: 800,
+        total_gst: 144,
+        delivery_fee: 0,
+        is_free_delivery: true,
+        grand_total: 919
+      },
+      internal: {
+        total_wholesale_cost: 600,
+        gross_profit_products: 344,
+        delivery_expense: 0,
+        delivery_fee_charged: 0,
+        final_net_profit: 319,
+        final_net_margin_on_wholesale_pct: 53.17
+      },
+      metadata: {
+        invoice_no: 'PM-HIST-FLAT-01',
+        customer_name: 'Legacy Flat Buyer',
+        invoice_date: '2026-09-25',
+        payment_status: 'Paid'
+      }
+    };
+
+    // 1. Top-level discount only (nested delivery.discount & customer.discount omitted)
+    const discOnly = normalizeInvoiceForDisplay({
+      ...JSON.parse(JSON.stringify(baseLegacyGst)),
+      discount: 25.5
+    });
+    expect(discOnly.isHistoricalGst).toBe(true);
+    expect(discOnly.pricingModel).toBe('gst_legacy');
+    expect(discOnly.customer.discount).toBe(25.5);
+    expect(discOnly.delivery.discount).toBe(25.5);
+    expect(discOnly.customer.round_off).toBe(0);
+    expect(discOnly.customer.subtotal).toBe(800);
+    expect(discOnly.customer.total_gst).toBe(144);
+    expect(discOnly.customer.grand_total).toBe(919);
+
+    // 2. Top-level round_off only (including negative round_off)
+    const roundOnlyPos = normalizeInvoiceForDisplay({
+      ...JSON.parse(JSON.stringify(baseLegacyGst)),
+      round_off: 0.45
+    });
+    expect(roundOnlyPos.customer.round_off).toBe(0.45);
+    expect(roundOnlyPos.customer.discount).toBe(0);
+    expect(roundOnlyPos.customer.total_gst).toBe(144);
+
+    const roundOnlyNeg = normalizeInvoiceForDisplay({
+      ...JSON.parse(JSON.stringify(baseLegacyGst)),
+      round_off: -0.35
+    });
+    expect(roundOnlyNeg.customer.round_off).toBe(-0.35);
+    expect(roundOnlyNeg.customer.grand_total).toBe(919);
+
+    // 3. Both top-level discount and round_off together
+    const bothTopLevel = normalizeInvoiceForDisplay({
+      ...JSON.parse(JSON.stringify(baseLegacyGst)),
+      discount: 40,
+      round_off: -0.25
+    });
+    expect(bothTopLevel.customer.discount).toBe(40);
+    expect(bothTopLevel.delivery.discount).toBe(40);
+    expect(bothTopLevel.customer.round_off).toBe(-0.25);
+    expect(bothTopLevel.customer.subtotal).toBe(800);
+    expect(bothTopLevel.customer.total_gst).toBe(144);
+    expect(bothTopLevel.customer.grand_total).toBe(919);
+    expect(bothTopLevel.internal.final_net_profit).toBe(319);
+
+    // Verify WhatsApp output also preserves archived GST totals & fallen-back fields cleanly
+    const flatWa = generateInvoiceWhatsAppText(bothTopLevel);
+    expect(flatWa).toContain('Subtotal (Taxable): ₹800.00');
+    expect(flatWa).toContain('Total GST (Archived): ₹144.00');
+    expect(flatWa).toContain('Discount: - ₹40.00');
+    expect(flatWa).toContain('Round Off: -₹0.25');
+    expect(flatWa).toContain('*GRAND TOTAL: ₹919.00*');
+
+    // 4. Nested fields take strict precedence over top-level fallbacks
+    const nestedPositive = normalizeInvoiceForDisplay({
+      ...JSON.parse(JSON.stringify(baseLegacyGst)),
+      discount: 99,
+      round_off: 0.99,
+      delivery: { discount: 15 },
+      customer: { ...baseLegacyGst.customer, discount: 30, round_off: -0.15 }
+    });
+    expect(nestedPositive.customer.discount).toBe(15);
+    expect(nestedPositive.delivery.discount).toBe(15);
+    expect(nestedPositive.customer.round_off).toBe(-0.15);
+
+    // 5. Explicit zero values: nested 0 overrides non-zero top-level; explicit top-level 0 works too
+    const nestedExplicitZero = normalizeInvoiceForDisplay({
+      ...JSON.parse(JSON.stringify(baseLegacyGst)),
+      discount: 75,
+      round_off: -0.45,
+      delivery: { discount: 0 },
+      customer: { ...baseLegacyGst.customer, discount: 0, round_off: 0 }
+    });
+    expect(Object.is(nestedExplicitZero.customer.discount, 0)).toBe(true);
+    expect(Object.is(nestedExplicitZero.delivery.discount, 0)).toBe(true);
+    expect(Object.is(nestedExplicitZero.customer.round_off, 0)).toBe(true);
+
+    const topLevelExplicitZero = normalizeInvoiceForDisplay({
+      ...JSON.parse(JSON.stringify(baseLegacyGst)),
+      discount: 0,
+      round_off: 0
+    });
+    expect(Object.is(topLevelExplicitZero.customer.discount, 0)).toBe(true);
+    expect(Object.is(topLevelExplicitZero.customer.round_off, 0)).toBe(true);
+    expect(topLevelExplicitZero.customer.total_gst).toBe(144);
+    expect(topLevelExplicitZero.customer.grand_total).toBe(919);
+
+    // Non-historical empty-items summary also honors top-level & nested explicit 0 properly
+    const emptyNonGstZero = normalizeInvoiceForDisplay({
+      id: 'inv_nongst_empty_0',
+      pricingModel: 'no_gst_v2',
+      items: [],
+      discount: 50,
+      round_off: 0.4,
+      delivery: { discount: 0 },
+      customer: { subtotal: 0, delivery_fee: 0, round_off: 0, grand_total: 0 }
+    });
+    expect(Object.is(emptyNonGstZero.customer.discount, 0)).toBe(true);
+    expect(Object.is(emptyNonGstZero.customer.round_off, 0)).toBe(true);
+  });
 });

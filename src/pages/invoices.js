@@ -687,13 +687,18 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     }
   }
 
+  const resolvedHydratedDiscount = pickFiniteNumber(
+    existingInvoice?.delivery?.discount,
+    existingInvoice?.customer?.discount,
+    existingInvoice?.discount
+  );
   const currentDelivery = {
     deliveryService: existingInvoice?.delivery?.deliveryService || "Direct Handover / Self Pickup",
     paidDeliveryFee: existingInvoice?.delivery?.paidDeliveryFee ?? existingInvoice?.porter_fee ?? 0,
     packagingMisc: existingInvoice?.delivery?.packagingMisc || 0,
     customerDeliveryFeeAmount: existingInvoice?.delivery?.customerDeliveryFeeAmount ?? existingInvoice?.customer_delivery_fee ?? 50,
     deliveryThreshold: existingInvoice?.delivery?.deliveryThreshold ?? 700,
-    discount: existingInvoice?.delivery?.discount ?? existingInvoice?.customer?.discount ?? 0
+    discount: resolvedHydratedDiscount !== undefined ? Math.max(0, resolvedHydratedDiscount) : 0
   };
 
   const preOrderObj = currentMappedComponentOrderId ? materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId)) : null;
@@ -1854,6 +1859,8 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
           delete invoiceRecord.profit_margin_percent;
           delete invoiceRecord.is_delivery_free;
           delete invoiceRecord.porter_fee;
+          delete invoiceRecord.discount;
+          delete invoiceRecord.round_off;
         }
       }
 
@@ -1896,22 +1903,22 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         if (newOrder) {
           const updatedOrder = syncToOrder
             ? buildComponentOrderSyncUpdate(newOrder, {
-                formattedItems,
-                totalQty,
-                custTotal,
-                wholesaleTotal,
-                netProfit,
-                customerName: newOrder.customerName,
-                phone: newOrder.contactNo,
-                invoiceId: savedInvoiceId,
-                invoiceNo: invoiceRecord.metadata?.invoice_no,
-                isPaid
-              })
+              formattedItems,
+              totalQty,
+              custTotal,
+              wholesaleTotal,
+              netProfit,
+              customerName: newOrder.customerName,
+              phone: newOrder.contactNo,
+              invoiceId: savedInvoiceId,
+              invoiceNo: invoiceRecord.metadata?.invoice_no,
+              isPaid
+            })
             : {
-                ...newOrder,
-                invoiceId: savedInvoiceId,
-                invoiceNo: invoiceRecord.metadata?.invoice_no
-              };
+              ...newOrder,
+              invoiceId: savedInvoiceId,
+              invoiceNo: invoiceRecord.metadata?.invoice_no
+            };
           await update('materialOrders', updatedOrder);
         }
       } else if (syncToOrder && (invoiceRecord.items || []).length > 0) {
@@ -1986,8 +1993,8 @@ function resolveLegacyGstItemDisplay(it) {
   const inclUnit = it?.unit_price_incl_gst !== undefined
     ? (parseFloat(it.unit_price_incl_gst) || 0)
     : (excl > 0
-        ? parseFloat((excl * (1 + normRate)).toFixed(2))
-        : (parseFloat(it?.selling_unit_price ?? it?.unit_price ?? 0) || (qty > 0 && it?.line_total !== undefined ? parseFloat((parseFloat(it.line_total) / qty).toFixed(2)) : 0)));
+      ? parseFloat((excl * (1 + normRate)).toFixed(2))
+      : (parseFloat(it?.selling_unit_price ?? it?.unit_price ?? 0) || (qty > 0 && it?.line_total !== undefined ? parseFloat((parseFloat(it.line_total) / qty).toFixed(2)) : 0)));
 
   const rawFlatDisc = Math.max(0, parseFloat(it?.discount) || 0);
   const rawPctDisc = Math.max(0, Math.min(100, parseFloat(it?.discount_pct) || 0));
@@ -2040,6 +2047,18 @@ function resolveLegacyGstItemDisplay(it) {
 }
 
 /**
+ * Pick the first explicitly provided finite numeric value (preserving valid 0 without truthiness confusion).
+ */
+function pickFiniteNumber(...candidates) {
+  for (const val of candidates) {
+    if (val === undefined || val === null || val === '') continue;
+    const num = Number(val);
+    if (Number.isFinite(num)) return num;
+  }
+  return undefined;
+}
+
+/**
  * Normalize an invoice for display/preview/WhatsApp.
  * - Preserves archived historical GST invoices verbatim without modifying stored figures.
  * - Reconciles all current/new non-GST invoices through calculateInvoice() as a single math source.
@@ -2056,7 +2075,7 @@ export function normalizeInvoiceForDisplay(invoice) {
   const rawInternal = (invoice.internal && typeof invoice.internal === 'object') ? invoice.internal : {};
   const toNum = (v) => {
     const n = parseFloat(v);
-    return Number.isFinite(n) ? parseFloat(n.toFixed(2)) : 0;
+    return Number.isFinite(n) ? (parseFloat(n.toFixed(2)) || 0) : 0;
   };
   const parsedThreshold = parseFloat(rawDel.deliveryThreshold);
   const threshold = Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 700;
@@ -2079,14 +2098,15 @@ export function normalizeInvoiceForDisplay(invoice) {
     const legacySubtotal = rawCust.subtotal !== undefined
       ? toNum(rawCust.subtotal)
       : (invoice.customer_subtotal !== undefined
-          ? toNum(invoice.customer_subtotal)
-          : toNum(normalizedItems.reduce((s, it) => s + (parseFloat(it.line_total_excl_tax ?? it.line_subtotal ?? 0) || ((parseFloat(it.unit_price_excl_tax) || 0) * it.quantity)), 0)));
+        ? toNum(invoice.customer_subtotal)
+        : toNum(normalizedItems.reduce((s, it) => s + (parseFloat(it.line_total_excl_tax ?? it.line_subtotal ?? 0) || ((parseFloat(it.unit_price_excl_tax) || 0) * it.quantity)), 0)));
     const legacyGst = rawCust.total_gst !== undefined
       ? toNum(rawCust.total_gst)
       : (invoice.total_gst !== undefined
-          ? toNum(invoice.total_gst)
-          : toNum(normalizedItems.reduce((s, it) => s + (parseFloat(it.line_gst) || 0), 0)));
-    const legacyDiscount = Math.max(0, toNum(rawDel.discount !== undefined ? rawDel.discount : rawCust.discount));
+        ? toNum(invoice.total_gst)
+        : toNum(normalizedItems.reduce((s, it) => s + (parseFloat(it.line_gst) || 0), 0)));
+    const resolvedLegacyDiscount = pickFiniteNumber(rawDel.discount, rawCust.discount, invoice.discount);
+    const legacyDiscount = resolvedLegacyDiscount !== undefined ? Math.max(0, toNum(resolvedLegacyDiscount)) : 0;
     const legacyDelivery = Math.max(0, toNum(rawCust.delivery_fee !== undefined ? rawCust.delivery_fee : invoice.customer_delivery_fee));
     const legacyGrand = rawCust.grand_total !== undefined
       ? toNum(rawCust.grand_total)
@@ -2094,9 +2114,10 @@ export function normalizeInvoiceForDisplay(invoice) {
     const legacyProductBill = rawCust.product_bill !== undefined
       ? toNum(rawCust.product_bill)
       : (invoice.customer_product_bill !== undefined
-          ? toNum(invoice.customer_product_bill)
-          : toNum((legacySubtotal + legacyGst) - legacyDiscount));
-    const legacyRound = toNum(rawCust.round_off);
+        ? toNum(invoice.customer_product_bill)
+        : toNum((legacySubtotal + legacyGst) - legacyDiscount));
+    const resolvedLegacyRound = pickFiniteNumber(rawCust.round_off, invoice.round_off);
+    const legacyRound = resolvedLegacyRound !== undefined ? toNum(resolvedLegacyRound) : 0;
     const totalWholesale = rawInternal.total_wholesale_cost !== undefined
       ? toNum(rawInternal.total_wholesale_cost)
       : toNum(invoice.wholesaler_subtotal);
@@ -2160,9 +2181,10 @@ export function normalizeInvoiceForDisplay(invoice) {
     };
   }
 
-  const discountFallback = rawDel.discount !== undefined ? rawDel.discount : rawCust.discount;
+  const discountFallback = pickFiniteNumber(rawDel.discount, rawCust.discount, invoice.discount);
   if (rawItems.length === 0 && rawCust.grand_total !== undefined) {
     const emptyCalc = calculateInvoice([], { ...rawDel, discount: discountFallback }, rawMeta);
+    const resolvedRound = pickFiniteNumber(rawCust.round_off, invoice.round_off);
     return {
       ...invoice,
       isHistoricalGst: false,
@@ -2172,10 +2194,10 @@ export function normalizeInvoiceForDisplay(invoice) {
       customer: {
         ...emptyCalc.customer,
         subtotal: toNum(rawCust.subtotal),
-        discount: Math.max(0, toNum(discountFallback)),
+        discount: discountFallback !== undefined ? Math.max(0, toNum(discountFallback)) : 0,
         delivery_fee: Math.max(0, toNum(rawCust.delivery_fee)),
         is_free_delivery: Boolean(rawCust.is_free_delivery),
-        round_off: toNum(rawCust.round_off),
+        round_off: resolvedRound !== undefined ? toNum(resolvedRound) : 0,
         grand_total: toNum(rawCust.grand_total)
       },
       internal: (invoice.internal && typeof invoice.internal === 'object') ? invoice.internal : emptyCalc.internal,
