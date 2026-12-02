@@ -20,6 +20,7 @@ import {
   validatePasswordStrength
 } from '../auth.js';
 import { hasUsernameResolverEndpoint } from '../firebase.js';
+import { syncPwaInstallUi } from '../pwaInstall.js';
 import { escapeHtml, isAlreadyBound } from '../utils.js';
 
 let currentView = 'signin'; // 'signin' | 'signup' | 'forgot'
@@ -479,6 +480,14 @@ export function renderLoginPage(accountState = getCurrentAccountState()) {
           ${bodyHtml}
         </div>
 
+        <div id="pwa-login-install-slot" class="pwa-login-install-slot hidden">
+          <button type="button" class="btn-secondary auth-full-btn pwa-login-install-btn" id="btn-login-install-app">
+            <span class="material-icons-round">install_mobile</span>
+            <span id="btn-login-install-label">Install App</span>
+          </button>
+          <p id="pwa-login-install-hint" class="pwa-login-install-hint hidden"></p>
+        </div>
+
         <div class="login-footer-info">
           <span class="material-icons-round" style="font-size:14px;">verified_user</span>
           <span>Secured by Firebase Authentication &amp; Admin Role Approval</span>
@@ -613,6 +622,7 @@ export function initLoginPage() {
   if (!overlay) return;
 
   bindPasswordToggles(overlay);
+  syncPwaInstallUi();
 
   const pendingNotice = consumePendingAuthNotice();
   if (pendingNotice) {

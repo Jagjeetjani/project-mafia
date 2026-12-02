@@ -7,10 +7,12 @@
   <meta name="referrer" content="no-referrer" />
   <meta name="description" content="Project Mafia - Business Management Software for Ready-Made Projects & Components" />
   <title>Project Mafia — Business Manager</title>
-  <link rel="icon" type="image/png" href="./favicon.png" />
-  <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
-  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./favicon.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="./logo.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+  <link rel="manifest" type="application/manifest+json" href="./manifest.json" />
   <meta name="theme-color" content="#0a0e1a" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <!-- iOS Safari PWA / Fullscreen Optimization -->
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -109,6 +111,10 @@
       </nav>
 
       <div class="sidebar-footer">
+        <button type="button" id="btn-sidebar-install-app" class="btn-install-sidebar hidden">
+          <span class="material-icons-round">install_mobile</span>
+          <span id="btn-sidebar-install-label">Install App</span>
+        </button>
         <div class="storage-info">
           <span class="material-icons-round">storage</span>
           <span id="storage-status">Local Storage</span>
@@ -136,6 +142,10 @@
             <span class="cloud-sync-dot"></span>
             <span id="cloud-sync-label">Firebase Cloud Live</span>
           </div>
+          <button type="button" class="btn-install-topbar hidden" id="btn-topbar-install-app" title="Install Project Mafia App">
+            <span class="material-icons-round">download</span>
+            <span>Install App</span>
+          </button>
           <button class="btn-icon" id="btn-notifications" title="Notifications">
             <span class="material-icons-round">notifications</span>
             <span class="notification-dot" id="notification-dot"></span>
@@ -154,6 +164,23 @@
           </div>
         </div>
       </header>
+
+      <!-- Unobtrusive PWA Install Prompt Banner (hidden in standalone / installed state) -->
+      <div id="pwa-install-banner" class="pwa-install-banner hidden" role="region" aria-label="Install Project Mafia">
+        <div class="pwa-install-banner-left">
+          <img src="./favicon.png" alt="Project Mafia" class="pwa-install-banner-icon" />
+          <div class="pwa-install-banner-copy">
+            <strong id="pwa-banner-title">Install Project Mafia</strong>
+            <span id="pwa-banner-text">Install for fast standalone launch and offline workshop access.</span>
+          </div>
+        </div>
+        <div class="pwa-install-banner-actions">
+          <button type="button" id="pwa-banner-install-btn" class="btn-primary pwa-banner-action-btn">Install App</button>
+          <button type="button" id="pwa-banner-dismiss-btn" class="btn-icon pwa-banner-close-btn" aria-label="Dismiss install banner" title="Dismiss">
+            <span class="material-icons-round">close</span>
+          </button>
+        </div>
+      </div>
 
       <!-- Page Container -->
       <div id="page-container" class="page-container">

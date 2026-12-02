@@ -15,6 +15,7 @@ import {
   loadAdminAccountManagementData
 } from './auth.js';
 import { showToast, formatCurrency, cleanCustomerName, escapeHtml, sanitizeCssColor, idsEqual, isAlreadyBound, closeModalOverlay } from './utils.js';
+import { initPwaInstall, syncPwaInstallUi } from './pwaInstall.js';
 
 // Register PWA Service Worker externally (CSP script-src 'self' compliant)
 if (
@@ -41,6 +42,15 @@ if (
             newWorker.postMessage({ type: 'SKIP_WAITING' });
           }
         });
+      });
+
+      const checkForSwUpdate = () => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        reg.update().catch(() => {});
+      };
+      window.addEventListener('online', checkForSwUpdate);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') checkForSwUpdate();
       });
     }).catch((err) => {
       console.warn('PWA SW registration failed:', err);
@@ -85,6 +95,9 @@ let currentPage = 'dashboard';
 // Initialize Application
 document.addEventListener('DOMContentLoaded', async () => {
   try {
+    // Attach PWA install listeners early so `beforeinstallprompt` is never missed during async auth startup
+    initPwaInstall();
+
     // Restore persisted Firebase Auth session and verify authoritative RTDB /users/{uid} status + role BEFORE loading stores
     await initAuthSession();
     const bootUser = getCurrentUser();
@@ -481,6 +494,7 @@ export function setupAppForRole(user, accountState = getCurrentAccountState()) {
     loginOverlay.innerHTML = '';
   }
   if (appContainer) appContainer.style.display = 'flex';
+  syncPwaInstallUi();
 
   // Update topbar user pill
   const displayName = approvedUser.fullName || approvedUser.name || approvedUser.username || 'User';

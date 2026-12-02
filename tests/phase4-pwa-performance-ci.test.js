@@ -21,12 +21,16 @@ describe('Phase 4 — PWA Manifest, Image Formats & Asset Cleanup', () => {
     expect(manifest.icons.length).toBeGreaterThanOrEqual(2);
 
     const logo = readPngDimensions(path.resolve('public/logo.png'));
+    const maskableLogo = readPngDimensions(path.resolve('public/logo-maskable.png'));
     const favicon = readPngDimensions(path.resolve('public/favicon.png'));
     const appleIcon = readPngDimensions(path.resolve('public/apple-touch-icon.png'));
 
     expect(logo.width).toBe(512);
     expect(logo.height).toBe(512);
     expect(logo.bytes).toBeLessThan(250_000);
+
+    expect(maskableLogo.width).toBe(512);
+    expect(maskableLogo.height).toBe(512);
 
     expect(favicon.width).toBe(192);
     expect(favicon.height).toBe(192);
@@ -36,12 +40,27 @@ describe('Phase 4 — PWA Manifest, Image Formats & Asset Cleanup', () => {
     expect(appleIcon.height).toBe(180);
     expect(appleIcon.bytes).toBeLessThan(60_000);
 
+    expect(manifest.name).toBe('Project Mafia');
+    expect(manifest.short_name).toBe('Project Mafia');
+    expect(manifest.start_url).toBe('/project-mafia/');
+    expect(manifest.scope).toBe('/project-mafia/');
+    expect(manifest.display).toBe('standalone');
+    expect(manifest.orientation).toBe('portrait');
+    expect(manifest.theme_color).toBe('#0a0e1a');
+    expect(manifest.background_color).toBe('#0a0e1a');
+
     const logoManifest = manifest.icons.find(i => i.src === './logo.png');
+    const maskableManifest = manifest.icons.find(i => i.src === './logo-maskable.png');
     const favManifest = manifest.icons.find(i => i.src === './favicon.png');
     expect(logoManifest?.sizes).toBe('512x512');
     expect(logoManifest?.type).toBe('image/png');
+    expect(logoManifest?.purpose).toBe('any');
+    expect(maskableManifest?.sizes).toBe('512x512');
+    expect(maskableManifest?.type).toBe('image/png');
+    expect(maskableManifest?.purpose).toBe('maskable');
     expect(favManifest?.sizes).toBe('192x192');
     expect(favManifest?.type).toBe('image/png');
+    expect(favManifest?.purpose).toBe('any');
 
     // Genuine JPEG QR in public/ and zero unused template files
     const qrBuf = fs.readFileSync(path.resolve('public/payment-qr.jpg'));

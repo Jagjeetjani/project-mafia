@@ -855,7 +855,7 @@ describe('Phase 6 / 6.1 — Cross-User Cache Isolation, Queue Scoping, Auth UI &
         .toThrow(/--confirm-first-admin/i);
       expect(() => assertBootstrapPreconditions(
         { 'confirm-first-admin': true, uid: 'uid_owner_123456', email: 'attacker@example.com' },
-        { GOOGLE_APPLICATION_CREDENTIALS: 'C:\\outside\\sa.json' }
+        { GOOGLE_APPLICATION_CREDENTIALS: path.resolve('..', 'outside-sa.json') }
       )).toThrow(/Owner email mismatch/i);
       expect(() => assertBootstrapPreconditions(
         { 'confirm-first-admin': true, uid: 'uid_owner_123456', email: 'jagjeetsinghjani3@gmail.com' },
@@ -864,10 +864,13 @@ describe('Phase 6 / 6.1 — Cross-User Cache Isolation, Queue Scoping, Auth UI &
       expect(() => assertBootstrapPreconditions(
         { 'confirm-first-admin': true, uid: 'uid_owner_123456', email: 'jagjeetsinghjani3@gmail.com' },
         {
-          GOOGLE_APPLICATION_CREDENTIALS: path.resolve('package.json').replace(/Project Mafia.*/i, 'outside-mafia-cred.json')
+          GOOGLE_APPLICATION_CREDENTIALS: path.resolve('..', 'outside-mafia-cred.json')
         }
       )).toThrow(/does not exist/i);
-      const extTempFile = path.resolve(path.parse(process.cwd()).root, 'Windows', 'System32', 'drivers', 'etc', 'hosts');
+      const fallbackWinHosts = path.resolve(path.parse(process.cwd()).root, 'Windows', 'System32', 'drivers', 'etc', 'hosts');
+      const extTempFile = fs.existsSync(process.execPath) && !path.resolve(process.execPath).startsWith(path.resolve(process.cwd()))
+        ? process.execPath
+        : fallbackWinHosts;
       if (fs.existsSync(extTempFile)) {
         expect(() => assertBootstrapPreconditions(
           { 'confirm-first-admin': true, uid: 'uid_owner_123456', email: 'jagjeetsinghjani3@gmail.com' },
