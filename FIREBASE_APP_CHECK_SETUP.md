@@ -33,10 +33,10 @@ This document explains how Project Mafia prepares **Firebase App Check** using *
 - **Firebase Authentication (`project-mafia-d940c`):** Optional App Check protection against scripted sign-up/reset abuse when enforced in Firebase Console.
 - **Future `resolveUsernameForAuth` Gen-2 Cloud Function (Blaze):** Requires verifying `X-Firebase-AppCheck` server-side via `getAppCheck().verifyToken(...)`.
 
-### Monitoring First — Do NOT Enable Enforcement Automatically
-1. **Step 1 — Register Provider:** When approved, create a reCAPTCHA v3 key pair for domains `jagjeetjani.github.io`, `project-mafia-d940c.firebaseapp.com` (and optionally `localhost` for local testing) in Google reCAPTCHA / Cloud Console. Store the **Secret Key** strictly inside **Firebase Console -> App Check -> Apps -> Project Mafia -> reCAPTCHA v3**.
-2. **Step 2 — Deploy Frontend with Public Site Key:** Supply the public Site Key via `VITE_RECAPTCHA_SITE_KEY` during build/CI deployment.
-3. **Step 3 — Observe Metrics (Unenforced):** Open **Firebase Console -> App Check -> Realtime Database / Auth Metrics**. Confirm requests from real browsers appear under **Verified requests** before toggling **Enforce**.
+### Monitoring First — Optional & Unenforced Until Verified
+1. **Step 1 — Register Provider:** When approved, create a reCAPTCHA v3 key pair for domains `jagjeetjani.github.io`, `project-mafia-d940c.firebaseapp.com` (and optionally `localhost` for local testing) in Google reCAPTCHA / Cloud Console. Store the **Secret Key** strictly inside **Firebase Console -> App Check -> Apps -> Project Mafia -> reCAPTCHA v3** (never expose the private secret key in client builds or GitHub build env vars).
+2. **Step 2 — Wire & Deploy Public Site Key (`VITE_RECAPTCHA_SITE_KEY`):** Configure the public Site Key as a GitHub Actions Variable (`vars.VITE_RECAPTCHA_SITE_KEY`) and wire it into [`.github/workflows/deploy.yml`](./.github/workflows/deploy.yml) (`env:` on the `npm run build` step — note `deploy.yml` currently builds without an `env:` block, so App Check stays safely off on initial Spark deployment until wired).
+3. **Step 3 — Observe Metrics (Stay Unenforced):** Open **Firebase Console -> App Check -> Realtime Database / Auth Metrics**. Keep App Check **unenforced** until requests from real browsers appear consistently under **Verified requests**.
 4. **Step 4 — Manual Verification & Enforcement Gate:**
    - Open `https://jagjeetjani.github.io/project-mafia/` in Chrome DevTools -> **Network** -> filter `firebaseappcheck` -> verify HTTP `200` `exchangeRecaptchaV3Token` responses and zero CSP errors in Console.
    - Verify legacy/stale offline service-worker tabs have updated (`dist/sw.js` build hash refreshed) so legitimate staff devices carry the App Check build **before** clicking **Enforce** on Realtime Database.
