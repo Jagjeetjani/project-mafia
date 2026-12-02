@@ -4,48 +4,99 @@
  * Enhanced with Role-Based Access Control (RBAC), Work Portal & Delegation
  */
 import {
-  initDB, getAll, bulkAdd, count, add, clearStore, update,
-  resetProjectOrdersToSeed, resetMaterialOrdersToSeed
+  initDB, getAll, bulkAdd, count, clearStore, update,
+  resetProjectOrdersToSeed, resetMaterialOrdersToSeed,
+  clearSensitiveSessionData, isStoreCloudVerified
 } from './db.js';
-import { isCloudConnected } from './firebase.js';
-import { getCurrentUser, logout, isAdmin, isWorker, checkAndSeedTeam } from './auth.js';
-import { renderLoginPage, initLoginPage } from './pages/login.js';
-import { renderWorkPortal, initWorkPortal } from './pages/workPortal.js';
-import { renderTeamPage, initTeamPage } from './pages/team.js';
-import { renderDashboard, initDashboard } from './pages/dashboard.js';
-import { renderProjectOrders, initProjectOrders, openProjectModal } from './pages/projects.js';
-import { renderAssignments, initAssignments, openAssignmentModal } from './pages/assignments.js';
-import { renderMaterialOrders, initMaterialOrders, openMaterialModal } from './pages/materials.js';
-import { renderPorterBatches, initPorterBatches, openBatchModal } from './pages/porterBatches.js';
-import { renderCustomers, initCustomers, openCustomerModal } from './pages/customers.js';
-import { renderInvoices, initInvoices, openCreateInvoiceModal } from './pages/invoices.js';
-import { renderImportExport, initImportExport } from './pages/importExport.js';
-import { seedProjectOrders, seedMaterialOrders, seedPorterBatches } from './seedData.js';
-import { showToast, formatCurrency, formatDate, cleanCustomerName } from './utils.js';
+import { isCloudConnected, cloudGetPath } from './firebase.js';
+import {
+  initAuthSession, recheckCurrentAccountStatus,
+  getCurrentUser, getCurrentAccountState, logout, isAdmin,
+  loadAdminAccountManagementData
+} from './auth.js';
+import { showToast, formatCurrency, cleanCustomerName, escapeHtml, sanitizeCssColor, idsEqual, isAlreadyBound, closeModalOverlay } from './utils.js';
 
-// Route Definitions with Role Guards
+// Register PWA Service Worker externally (CSP script-src 'self' compliant)
+if (
+  typeof window !== 'undefined' &&
+  'serviceWorker' in navigator &&
+  (window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+) {
+  let swRefreshing = false;
+  let expectSwUpdateReload = !!navigator.serviceWorker.controller;
+
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      if (reg.waiting && navigator.serviceWorker.controller) {
+        expectSwUpdateReload = true;
+        reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+      }
+      reg.addEventListener('updatefound', () => {
+        const newWorker = reg.installing;
+        if (!newWorker) return;
+        newWorker.addEventListener('statechange', () => {
+          if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+            expectSwUpdateReload = true;
+            // Activate updated cache on next navigation or reload cleanly
+            newWorker.postMessage({ type: 'SKIP_WAITING' });
+          }
+        });
+      });
+    }).catch((err) => {
+      console.warn('PWA SW registration failed:', err);
+    });
+  });
+
+  // Reload once ONLY when upgrading from a pre-existing SW controller;
+  // cold first-time activation (clients.claim) must never trigger an unexpected reload.
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!expectSwUpdateReload || swRefreshing) return;
+    swRefreshing = true;
+    window.location.reload();
+  });
+}
+
+// Lazy-loaded Route Definitions with Role Guards
 const routes = {
-  dashboard: { render: renderDashboard, init: initDashboard, title: 'Dashboard', adminOnly: true },
-  projects: { render: renderProjectOrders, init: initProjectOrders, title: 'Project Orders', adminOnly: true },
-  assignments: { render: renderAssignments, init: initAssignments, title: 'Assignment & Creative Orders', adminOnly: true },
-  materials: { render: renderMaterialOrders, init: initMaterialOrders, title: 'Material Orders', adminOnly: true },
-  batches: { render: renderPorterBatches, init: initPorterBatches, title: 'Porter Delivery Batches', adminOnly: true },
-  customers: { render: renderCustomers, init: initCustomers, title: 'Customers', adminOnly: true },
-  tasks: { render: renderWorkPortal, init: initWorkPortal, title: 'Work Portal' },
-  team: { render: renderTeamPage, init: initTeamPage, title: 'Team & Staff', adminOnly: true },
-  invoices: { render: renderInvoices, init: initInvoices, title: 'Invoices', adminOnly: true },
-  import: { render: renderImportExport, init: initImportExport, title: 'Import / Export', adminOnly: true },
+  dashboard: { load: () => import('./pages/dashboard.js'), render: 'renderDashboard', init: 'initDashboard', title: 'Dashboard', adminOnly: true },
+  projects: { load: () => import('./pages/projects.js'), render: 'renderProjectOrders', init: 'initProjectOrders', title: 'Project Orders', adminOnly: true },
+  assignments: { load: () => import('./pages/assignments.js'), render: 'renderAssignments', init: 'initAssignments', title: 'Assignment & Creative Orders', adminOnly: true },
+  materials: { load: () => import('./pages/materials.js'), render: 'renderMaterialOrders', init: 'initMaterialOrders', title: 'Material Orders', adminOnly: true },
+  batches: { load: () => import('./pages/porterBatches.js'), render: 'renderPorterBatches', init: 'initPorterBatches', title: 'Porter Delivery Batches', adminOnly: true },
+  customers: { load: () => import('./pages/customers.js'), render: 'renderCustomers', init: 'initCustomers', title: 'Customers', adminOnly: true },
+  tasks: { load: () => import('./pages/workPortal.js'), render: 'renderWorkPortal', init: 'initWorkPortal', title: 'Work Portal' },
+  team: { load: () => import('./pages/team.js'), render: 'renderTeamPage', init: 'initTeamPage', title: 'Team & Staff', adminOnly: true },
+  invoices: { load: () => import('./pages/invoices.js'), render: 'renderInvoices', init: 'initInvoices', title: 'Invoices', adminOnly: true },
+  import: { load: () => import('./pages/importExport.js'), render: 'renderImportExport', init: 'initImportExport', title: 'Import / Export', adminOnly: true },
 };
+
+const routeModuleCache = new Map();
+async function loadRouteModule(pageId) {
+  const route = routes[pageId];
+  if (!route) return null;
+  if (!routeModuleCache.has(pageId)) {
+    routeModuleCache.set(pageId, route.load());
+  }
+  return await routeModuleCache.get(pageId);
+}
 
 let currentPage = 'dashboard';
 
 // Initialize Application
 document.addEventListener('DOMContentLoaded', async () => {
   try {
-    await initDB();
-    await checkAndSeedDatabase();
-    await checkAndSeedTeam();
-    await updateSidebarBadges();
+    // Restore persisted Firebase Auth session and verify authoritative RTDB /users/{uid} status + role BEFORE loading stores
+    await initAuthSession();
+    const bootUser = getCurrentUser();
+
+    if (bootUser && bootUser.status === 'approved') {
+      await initDB();
+      if (bootUser.role === 'admin') {
+        await checkAndSeedDatabase();
+      }
+      await updateSidebarBadges();
+    }
+
     setupNavigation();
     setupGlobalSearch();
     setupQuickAdd();
@@ -55,11 +106,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     setupCloudSyncPill();
     setupAuthListeners();
 
+    if (typeof window !== 'undefined' && !isAlreadyBound(document.body, 'badgesListenerBound')) {
+      window.addEventListener('pm-badges-dirty', () => {
+        updateSidebarBadges();
+      });
+    }
+
     // Cross-device real-time sync listener:
     // When any device modifies data, instantly refresh badges and active view without scroll jumping or wiping inputs!
     window.addEventListener('cloud-data-changed', async (e) => {
       const { storeName } = e.detail || {};
+      const activeUser = getCurrentUser();
+      if (!activeUser || activeUser.status !== 'approved') return;
+
       await updateSidebarBadges();
+
+      const appEl = document.getElementById('app');
+      if (!appEl || appEl.style.display === 'none') return;
 
       const storeToRouteMap = {
         projectOrders: 'projects',
@@ -72,7 +135,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         teamMembers: 'team',
       };
 
+      if (routes[currentPage]?.adminOnly && !isAdmin()) return;
+
       if (currentPage === 'dashboard' || (storeToRouteMap[storeName] && currentPage === storeToRouteMap[storeName])) {
+        if (currentPage === 'dashboard' && !document.getElementById('dashboard-stats')) return;
         const overlay = document.getElementById('modal-overlay');
         if (!overlay || overlay.classList.contains('hidden')) {
           // If the user is actively typing in a search box or input, do not interrupt them!
@@ -83,26 +149,14 @@ document.addEventListener('DOMContentLoaded', async () => {
           // Preserve scroll position
           const scrollY = window.scrollY;
 
-          // Surgical refresh: re-run the page's init() to update tables/stats without destroying outer DOM
+          // Surgical refresh: re-run the active page's init() via cached dynamic module without destroying outer DOM
           try {
-            if (currentPage === 'projects') {
-              await initProjectOrders();
-            } else if (currentPage === 'assignments') {
-              await initAssignments();
-            } else if (currentPage === 'materials') {
-              await initMaterialOrders();
-            } else if (currentPage === 'batches') {
-              await initPorterBatches();
-            } else if (currentPage === 'customers') {
-              await initCustomers();
-            } else if (currentPage === 'invoices') {
-              await initInvoices();
-            } else if (currentPage === 'tasks') {
-              await initWorkPortal();
-            } else if (currentPage === 'team') {
-              await initTeamPage();
-            } else if (currentPage === 'dashboard') {
-              await initDashboard();
+            if (routes[currentPage]?.init) {
+              const mod = await loadRouteModule(currentPage);
+              const initFn = mod?.[routes[currentPage].init];
+              if (typeof initFn === 'function') {
+                await initFn();
+              }
             }
           } catch (err) {
             console.error(`Error surgically refreshing page ${currentPage}:`, err);
@@ -114,15 +168,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     });
 
-    // Initialize UI for current user or show login screen
-    const user = getCurrentUser();
-    setupAppForRole(user);
+    // Initialize UI for verified approved user or show Sign-In / Account Status portal
+    setupAppForRole(bootUser);
 
-    // Update storage status indicator in sidebar footer
-    const storageEl = document.getElementById('storage-status');
-    if (storageEl) {
-      storageEl.innerHTML = `<span style="color:var(--text-success);font-weight:600">● Firebase Cloud Live</span>`;
-    }
+    // Update storage status indicator in sidebar footer cleanly based on actual cloud state
+    updateCloudStatusIndicators({
+      connected: isCloudConnected() && (typeof navigator === 'undefined' || navigator.onLine !== false),
+      syncing: false
+    });
   } catch (err) {
     console.error('Initialization error:', err);
     showToast('Failed to initialize database: ' + err.message, 'error');
@@ -133,6 +186,21 @@ document.addEventListener('DOMContentLoaded', async () => {
  * Seed database if completely empty in cloud
  */
 async function checkAndSeedDatabase() {
+  // Never seed business stores offline if cloud verification failed — prevents corrupting/duplicating data
+  if (!isStoreCloudVerified('projectOrders') || !isStoreCloudVerified('materialOrders')) {
+    console.warn('Skipping automatic business DB seeding because Firebase cloud verification did not succeed.');
+    return;
+  }
+
+  // Never seed sample orders automatically after fresh-start cleanup or if catalog is already initialized
+  const [freshStartFlag, catalogCount] = await Promise.all([
+    cloudGetPath('system/freshStart', { allowNull: true }).catch(() => null),
+    count('catalog').catch(() => 0)
+  ]);
+  if (freshStartFlag === true || catalogCount > 0) {
+    return;
+  }
+
   const pCount = await count('projectOrders');
   const mCount = await count('materialOrders');
   const bCount = await count('porterBatches');
@@ -140,15 +208,19 @@ async function checkAndSeedDatabase() {
   // Only seed if cloud database is completely empty
   if (pCount === 0 && mCount === 0) {
     console.log('Seeding initial business records to Firebase Cloud...');
+    const { seedProjectOrders, seedMaterialOrders } = await import('./seedData.js');
     await bulkAdd('projectOrders', JSON.parse(JSON.stringify(seedProjectOrders)));
     await bulkAdd('materialOrders', JSON.parse(JSON.stringify(seedMaterialOrders)));
     await syncCustomerDirectory(true);
   }
 
-  // Seed Porter Batches if empty
-  if (bCount === 0 && seedPorterBatches && seedPorterBatches.length > 0) {
-    console.log('Seeding initial Porter Batches to Firebase Cloud...');
-    await bulkAdd('porterBatches', JSON.parse(JSON.stringify(seedPorterBatches)));
+  // Seed Porter Batches if empty and cloud-verified
+  if (bCount === 0 && isStoreCloudVerified('porterBatches')) {
+    const { seedPorterBatches } = await import('./seedData.js');
+    if (seedPorterBatches && seedPorterBatches.length > 0) {
+      console.log('Seeding initial Porter Batches to Firebase Cloud...');
+      await bulkAdd('porterBatches', JSON.parse(JSON.stringify(seedPorterBatches)));
+    }
   }
 
   // Ensure project orders carry batchId & lotListNumber if linked material order has it
@@ -157,7 +229,7 @@ async function checkAndSeedDatabase() {
     const materials = await getAll('materialOrders');
     for (const p of projects) {
       if (p.materialOrderId) {
-        const m = materials.find(mat => mat.id === p.materialOrderId);
+        const m = materials.find(mat => idsEqual(mat.id, p.materialOrderId));
         if (m && m.batchId && (!p.batchId || !p.lotListNumber)) {
           p.batchId = m.batchId;
           p.lotListNumber = m.lotListNumber || 1;
@@ -170,13 +242,10 @@ async function checkAndSeedDatabase() {
   }
 }
 
-function setupCloudSyncPill() {
+function updateCloudStatusIndicators({ connected = isCloudConnected(), syncing = false, text = '' } = {}) {
   const pill = document.getElementById('cloud-sync-pill');
   const label = document.getElementById('cloud-sync-label');
-
-  window.addEventListener('cloud-sync-status', (e) => {
-    if (!pill || !label) return;
-    const { connected, syncing, text } = e.detail || {};
+  if (pill && label) {
     pill.classList.remove('syncing', 'offline');
     if (syncing) {
       pill.classList.add('syncing');
@@ -184,6 +253,23 @@ function setupCloudSyncPill() {
       pill.classList.add('offline');
     }
     label.textContent = text || (connected ? 'Firebase Cloud Live' : 'Offline');
+  }
+
+  const storageEl = document.getElementById('storage-status');
+  if (storageEl) {
+    if (syncing) {
+      storageEl.innerHTML = '<span style="color:var(--accent-blue, #3b82f6);font-weight:600">↻ Syncing Cloud...</span>';
+    } else if (connected) {
+      storageEl.innerHTML = '<span style="color:var(--text-success);font-weight:600">● Firebase Cloud Live</span>';
+    } else {
+      storageEl.innerHTML = '<span style="color:var(--text-warning);font-weight:600">● Offline (Local Cache Active)</span>';
+    }
+  }
+}
+
+function setupCloudSyncPill() {
+  window.addEventListener('cloud-sync-status', (e) => {
+    updateCloudStatusIndicators(e.detail || {});
   });
 }
 
@@ -198,6 +284,7 @@ export async function syncCustomerDirectory(forceReset = false) {
   const customerMap = new Map();
   existingCustomers.forEach(c => customerMap.set(c.name?.toLowerCase(), c));
 
+  const { seedProjectOrders, seedMaterialOrders } = await import('./seedData.js');
   const newCustomers = [];
 
   seedProjectOrders.forEach(order => {
@@ -239,6 +326,7 @@ export async function syncCustomerDirectory(forceReset = false) {
  * 1-Click Complete Force Sync from Verified Seed Data
  */
 export async function forceSyncPreloadedData() {
+  const { seedProjectOrders, seedMaterialOrders } = await import('./seedData.js');
   await resetProjectOrdersToSeed(seedProjectOrders);
   await resetMaterialOrdersToSeed(seedMaterialOrders);
   await syncCustomerDirectory();
@@ -253,6 +341,18 @@ export async function forceSyncPreloadedData() {
  */
 export async function updateSidebarBadges() {
   try {
+    const user = getCurrentUser();
+    if (!user) return;
+
+    if (user.role !== 'admin') {
+      const tCount = await count('workTasks');
+      const badgeT = document.getElementById('badge-tasks');
+      const bottomT = document.getElementById('bottom-badge-tasks');
+      if (badgeT) badgeT.textContent = tCount;
+      if (bottomT) bottomT.textContent = tCount;
+      return;
+    }
+
     const [pCount, aCount, mCount, bCount, tCount] = await Promise.all([
       count('projectOrders'),
       count('assignmentOrders'),
@@ -282,6 +382,15 @@ export async function updateSidebarBadges() {
     if (bottomM) bottomM.textContent = mCount;
     if (bottomB) bottomB.textContent = bCount;
     if (bottomT) bottomT.textContent = tCount;
+
+    const badgeTeam = document.getElementById('badge-team');
+    if (badgeTeam && isAdmin()) {
+      loadAdminAccountManagementData().then(({ accounts }) => {
+        const pendingCount = accounts.filter(a => a.status === 'pending').length;
+        badgeTeam.textContent = String(pendingCount);
+        badgeTeam.style.display = pendingCount > 0 ? '' : 'none';
+      }).catch(() => {});
+    }
   } catch (e) {
     console.warn('Could not update badges', e);
   }
@@ -291,30 +400,82 @@ export async function updateSidebarBadges() {
  * Setup Role-Based Access Control and Auth Listeners
  */
 function setupAuthListeners() {
-  window.addEventListener('auth-changed', (e) => {
-    setupAppForRole(e.detail?.user);
-  });
+  if (!isAlreadyBound(document.body, 'pmAuthListenersBound')) {
+    let authTransitionChain = Promise.resolve();
+    window.addEventListener('pm-auth-changed', (e) => {
+      authTransitionChain = authTransitionChain.then(async () => {
+        const status = e.detail?.status || 'unauthenticated';
+        const user = getCurrentUser();
+        if (status !== 'approved' || !user) {
+          await clearSensitiveSessionData().catch(() => {});
+          setupAppForRole(null, getCurrentAccountState());
+          return;
+        }
 
-  document.getElementById('btn-logout')?.addEventListener('click', () => {
-    logout();
-  });
+        await initDB();
+        if (user.role === 'admin') {
+          await checkAndSeedDatabase();
+        }
+        await updateSidebarBadges();
+        setupAppForRole(user, getCurrentAccountState());
+      }).catch((err) => {
+        console.warn('Auth transition error:', err);
+      });
+    });
+
+    window.addEventListener('online', () => {
+      recheckCurrentAccountStatus().catch(() => {});
+    });
+  }
+
+  const logoutBtn = document.getElementById('btn-logout');
+  if (logoutBtn && !isAlreadyBound(logoutBtn, 'logoutClickBound')) {
+    logoutBtn.addEventListener('click', async () => {
+      logoutBtn.disabled = true;
+      try {
+        await logout();
+      } finally {
+        logoutBtn.disabled = false;
+      }
+    });
+  }
 }
 
-export function setupAppForRole(user) {
+export function setupAppForRole(user, accountState = getCurrentAccountState()) {
   const loginOverlay = document.getElementById('login-overlay-root');
   const appContainer = document.getElementById('app');
+  const searchBar = document.querySelector('.topbar-search');
+  const searchInput = document.getElementById('global-search');
+  const searchDropdown = document.getElementById('global-search-results');
+  const notifBtn = document.getElementById('btn-notifications');
+  const notifDropdown = document.getElementById('notifications-dropdown');
+  const quickAddBtn = document.getElementById('btn-quick-add');
 
-  if (!user) {
+  const approvedUser = user && user.status === 'approved' && (user.role === 'admin' || user.role === 'worker')
+    ? user
+    : null;
+
+  if (!approvedUser) {
+    if (searchBar) searchBar.style.display = 'none';
+    if (notifBtn) notifBtn.style.display = 'none';
+    if (quickAddBtn) quickAddBtn.style.display = 'none';
+    if (searchDropdown) searchDropdown.classList.add('hidden');
+    if (notifDropdown) notifDropdown.classList.add('hidden');
+    if (searchInput) searchInput.value = '';
+
     if (loginOverlay) {
-      loginOverlay.innerHTML = renderLoginPage();
       loginOverlay.classList.remove('hidden');
-      initLoginPage();
+      import('./pages/login.js').then(({ renderLoginPage, initLoginPage }) => {
+        if (getCurrentUser()) return;
+        loginOverlay.innerHTML = renderLoginPage(accountState || getCurrentAccountState());
+        initLoginPage();
+      });
     }
     if (appContainer) appContainer.style.display = 'none';
     return;
   }
 
-  // User is authenticated
+  // User is authenticated and approved
   if (loginOverlay) {
     loginOverlay.classList.add('hidden');
     loginOverlay.innerHTML = '';
@@ -322,15 +483,33 @@ export function setupAppForRole(user) {
   if (appContainer) appContainer.style.display = 'flex';
 
   // Update topbar user pill
+  const displayName = approvedUser.fullName || approvedUser.name || approvedUser.username || 'User';
   const nameEl = document.getElementById('auth-user-name');
+  const roleEl = document.getElementById('auth-user-role');
   const avatarEl = document.getElementById('auth-avatar');
-  if (nameEl) nameEl.textContent = user.name;
+  if (nameEl) nameEl.textContent = displayName;
+  if (roleEl) {
+    roleEl.textContent = approvedUser.role === 'admin' ? 'Admin' : 'Staff';
+    roleEl.className = `auth-role-chip ${approvedUser.role === 'admin' ? 'admin' : 'worker'}`;
+  }
   if (avatarEl) {
-    avatarEl.textContent = user.name.charAt(0).toUpperCase();
-    avatarEl.style.background = user.avatarColor || '#6366f1';
+    avatarEl.textContent = displayName.charAt(0).toUpperCase();
+    avatarEl.style.background = sanitizeCssColor(approvedUser.avatarColor);
   }
 
-  const isUserAdmin = user.role === 'admin';
+  const isUserAdmin = approvedUser.role === 'admin';
+
+  // Restrict global financial search, financial notifications & quick-add strictly to Admins
+  if (searchBar) searchBar.style.display = isUserAdmin ? '' : 'none';
+  if (notifBtn) notifBtn.style.display = isUserAdmin ? '' : 'none';
+  if (quickAddBtn) quickAddBtn.style.display = isUserAdmin ? '' : 'none';
+  if (!isUserAdmin) {
+    if (searchDropdown) searchDropdown.classList.add('hidden');
+    if (notifDropdown) notifDropdown.classList.add('hidden');
+    if (searchInput) searchInput.value = '';
+  } else {
+    refreshNotifications(document.getElementById('notification-dot'), notifDropdown);
+  }
 
   // Toggle admin-only navigation links
   document.querySelectorAll('.admin-only-nav').forEach(el => {
@@ -377,7 +556,8 @@ export function setupAppForRole(user) {
  */
 export async function navigate(pageId) {
   const user = getCurrentUser();
-  const isUserWorker = user && user.role === 'worker';
+  if (!user) return;
+  const isUserWorker = user.role !== 'admin';
 
   // Role guard: Workers cannot access admin-only pages
   if (isUserWorker && routes[pageId]?.adminOnly) {
@@ -412,17 +592,23 @@ export async function navigate(pageId) {
     }
   });
 
-  // Render Page Content
+  // Render & Initialize Page Content via Dynamic Chunk Loader
   const container = document.getElementById('page-container');
   if (!container) return;
 
-  container.innerHTML = routes[pageId].render();
-
-  // Initialize Page Logic
   try {
-    await routes[pageId].init();
+    const mod = await loadRouteModule(pageId);
+    // Abort stale render if user navigated to another route while chunk was loading
+    if (currentPage !== pageId) return;
+    const route = routes[pageId];
+    if (!mod || typeof mod[route.render] !== 'function') return;
+
+    container.innerHTML = mod[route.render]();
+    if (typeof mod[route.init] === 'function') {
+      await mod[route.init]();
+    }
   } catch (err) {
-    console.error(`Error initializing page ${pageId}:`, err);
+    console.error(`Error loading/initializing page ${pageId}:`, err);
   }
 
   // Refresh badges in sidebar & bottom nav
@@ -492,6 +678,10 @@ function setupQuickAdd() {
 }
 
 function openQuickAddMenu() {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
@@ -554,34 +744,39 @@ function openQuickAddMenu() {
   document.getElementById('modal-close').onclick = () => overlay.classList.add('hidden');
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 
-  document.getElementById('qa-project').onclick = () => {
+  document.getElementById('qa-project').onclick = async () => {
     overlay.classList.add('hidden');
-    navigate('projects');
-    setTimeout(() => openProjectModal(), 100);
+    await navigate('projects');
+    const { openProjectModal } = await import('./pages/projects.js');
+    openProjectModal();
   };
 
-  document.getElementById('qa-assignment').onclick = () => {
+  document.getElementById('qa-assignment').onclick = async () => {
     overlay.classList.add('hidden');
-    navigate('assignments');
-    setTimeout(() => openAssignmentModal(), 100);
+    await navigate('assignments');
+    const { openAssignmentModal } = await import('./pages/assignments.js');
+    openAssignmentModal();
   };
 
-  document.getElementById('qa-material').onclick = () => {
+  document.getElementById('qa-material').onclick = async () => {
     overlay.classList.add('hidden');
-    navigate('materials');
-    setTimeout(() => openMaterialModal(), 100);
+    await navigate('materials');
+    const { openMaterialModal } = await import('./pages/materials.js');
+    openMaterialModal();
   };
 
-  document.getElementById('qa-batch').onclick = () => {
+  document.getElementById('qa-batch').onclick = async () => {
     overlay.classList.add('hidden');
-    navigate('batches');
-    setTimeout(() => openBatchModal(), 100);
+    await navigate('batches');
+    const { openBatchModal } = await import('./pages/porterBatches.js');
+    openBatchModal();
   };
 
-  document.getElementById('qa-customer').onclick = () => {
+  document.getElementById('qa-customer').onclick = async () => {
     overlay.classList.add('hidden');
-    navigate('customers');
-    setTimeout(() => openCustomerModal(), 100);
+    await navigate('customers');
+    const { openCustomerModal } = await import('./pages/customers.js');
+    openCustomerModal();
   };
 }
 
@@ -623,6 +818,7 @@ function setupGlobalSearch() {
   });
 
   searchInput.addEventListener('input', (e) => {
+    if (!isAdmin()) return;
     // Close notifications immediately when searching
     document.getElementById('notifications-dropdown')?.classList.add('hidden');
     updateClearBtnVisibility();
@@ -640,6 +836,7 @@ function setupGlobalSearch() {
   });
 
   searchInput.addEventListener('focus', () => {
+    if (!isAdmin()) return;
     // Close notifications immediately
     document.getElementById('notifications-dropdown')?.classList.add('hidden');
 
@@ -650,6 +847,7 @@ function setupGlobalSearch() {
 }
 
 async function performGlobalSearch(query, resultsContainer) {
+  if (!isAdmin()) return;
   const [projects, materials, customers] = await Promise.all([
     getAll('projectOrders'),
     getAll('materialOrders'),
@@ -678,7 +876,7 @@ async function performGlobalSearch(query, resultsContainer) {
   if (totalMatches === 0) {
     resultsContainer.innerHTML = `
       <div style="padding: 16px; text-align: center; color: var(--text-tertiary); font-size: 0.85rem;">
-        No results found for "${query}"
+        No results found for "${escapeHtml(query)}"
       </div>
     `;
     resultsContainer.classList.remove('hidden');
@@ -691,11 +889,11 @@ async function performGlobalSearch(query, resultsContainer) {
     html += `<div class="search-section-title">Project Orders (${matchedProjects.length})</div>`;
     matchedProjects.forEach(p => {
       html += `
-        <div class="search-result-item" data-type="project" data-id="${p.id}">
+        <div class="search-result-item" data-type="project" data-id="${escapeHtml(p.id)}">
           <span class="material-icons-round" style="color:var(--accent-purple)">inventory_2</span>
           <div style="flex:1; min-width:0;">
-            <div style="font-weight:600; color:var(--text-primary);">${p.projectName}</div>
-            <div style="font-size:0.75rem; color:var(--text-secondary);">${p.name} • ${formatCurrency(p.payment)} • ${p.status}</div>
+            <div style="font-weight:600; color:var(--text-primary);">${escapeHtml(p.projectName)}</div>
+            <div style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(p.name)} • ${escapeHtml(formatCurrency(p.payment))} • ${escapeHtml(p.status)}</div>
           </div>
         </div>
       `;
@@ -706,11 +904,11 @@ async function performGlobalSearch(query, resultsContainer) {
     html += `<div class="search-section-title">Material Orders (${matchedMaterials.length})</div>`;
     matchedMaterials.forEach(m => {
       html += `
-        <div class="search-result-item" data-type="material" data-id="${m.id}">
+        <div class="search-result-item" data-type="material" data-id="${escapeHtml(m.id)}">
           <span class="material-icons-round" style="color:var(--accent-green)">shopping_cart</span>
           <div style="flex:1; min-width:0;">
-            <div style="font-weight:600; color:var(--text-primary);">${m.materialItem}</div>
-            <div style="font-size:0.75rem; color:var(--text-secondary);">${m.customerName} • ${formatCurrency(m.totalPrice)} • ${m.orderStatus}</div>
+            <div style="font-weight:600; color:var(--text-primary);">${escapeHtml(m.materialItem)}</div>
+            <div style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(m.customerName)} • ${escapeHtml(formatCurrency(m.totalPrice))} • ${escapeHtml(m.orderStatus)}</div>
           </div>
         </div>
       `;
@@ -721,11 +919,11 @@ async function performGlobalSearch(query, resultsContainer) {
     html += `<div class="search-section-title">Customers (${matchedCustomers.length})</div>`;
     matchedCustomers.forEach(c => {
       html += `
-        <div class="search-result-item" data-type="customer" data-id="${c.id}">
+        <div class="search-result-item" data-type="customer" data-id="${escapeHtml(c.id)}">
           <span class="material-icons-round" style="color:var(--accent-blue)">person</span>
           <div style="flex:1; min-width:0;">
-            <div style="font-weight:600; color:var(--text-primary);">${c.name}</div>
-            <div style="font-size:0.75rem; color:var(--text-secondary);">${c.phone || 'No phone'}</div>
+            <div style="font-weight:600; color:var(--text-primary);">${escapeHtml(c.name)}</div>
+            <div style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(c.phone || 'No phone')}</div>
           </div>
         </div>
       `;
@@ -766,8 +964,11 @@ function setupNotifications() {
 
   refreshNotifications(notifDot, notifDropdown);
 
+  if (isAlreadyBound(notifBtn, 'notifBound')) return;
+
   notifBtn.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (!isAdmin()) return;
 
     // Close search dropdown immediately
     document.getElementById('global-search-results')?.classList.add('hidden');
@@ -803,11 +1004,14 @@ function setupNotifications() {
 }
 
 async function refreshNotifications(dot, dropdown) {
+  if (!isAdmin()) {
+    if (dot) dot.style.display = 'none';
+    if (dropdown) dropdown.innerHTML = '';
+    return;
+  }
+  if (!dropdown) return;
   try {
-    const [projects, materials] = await Promise.all([
-      getAll('projectOrders'),
-      getAll('materialOrders'),
-    ]);
+    const projects = await getAll('projectOrders');
 
     const waitingForMaterial = projects.filter(p => p.status === 'waiting');
     const pendingPayment = projects.filter(p => parseFloat(p.pending) > 0);
@@ -941,9 +1145,11 @@ function setupSidebarToggle() {
  * Setup Global Keyboard Shortcuts
  */
 function setupKeyboardShortcuts() {
+  if (isAlreadyBound(document.body, 'kbdBound')) return;
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
       e.preventDefault();
+      if (!isAdmin()) return;
       const search = document.getElementById('global-search');
       if (search) {
         search.focus();
@@ -957,7 +1163,7 @@ function setupKeyboardShortcuts() {
 
       const overlay = document.getElementById('modal-overlay');
       if (overlay && !overlay.classList.contains('hidden')) {
-        overlay.classList.add('hidden');
+        closeModalOverlay();
       }
 
       const searchDropdown = document.getElementById('global-search-results');

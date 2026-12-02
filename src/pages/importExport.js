@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Import / Export Page — CSV Import and JSON Cloud Backup / Restore
  * Directly connected to Firebase Cloud
@@ -5,8 +6,9 @@
 import { bulkAdd, exportAllData, importData, clearStore, getAll } from '../db.js';
 import {
   parseCSV, toCSV, downloadFile, showToast, showConfirm,
-  parseCurrency, normalizeStatus
+  parseCurrency, normalizeStatus, escapeHtml, isAlreadyBound, getLocalDateString
 } from '../utils.js';
+import { isAdmin } from '../auth.js';
 
 export function renderImportExport() {
   return `
@@ -109,7 +111,7 @@ export function renderImportExport() {
             </div>
             <h4>Full Backup (JSON)</h4>
           </div>
-          <p>Download complete backup of all data (projects, materials, customers, invoices) from Firebase Cloud.</p>
+          <p>Download complete backup of all 11 cloud stores (projects, materials, assignments, batches, customers, invoices, tasks, expenses, catalog, templates, team) as JSON.</p>
         </div>
         <div class="import-option" id="btn-clear-all" style="border-color: rgba(239,68,68,0.2);">
           <div style="display:flex; align-items:center; gap:12px; margin-bottom:12px;">
@@ -129,17 +131,22 @@ let pendingImportData = null;
 let pendingImportType = '';
 
 export function initImportExport() {
+  if (!isAdmin()) return;
   bindImportExportEvents();
 }
 
 function bindImportExportEvents() {
+  const clearBtn = document.getElementById('btn-clear-all');
+  if (isAlreadyBound(clearBtn)) return;
+
   // Tab switching
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
       document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
       btn.classList.add('active');
-      document.getElementById(`tab-${btn.dataset.tab}`)?.classList.add('active');
+      const tab = btn instanceof HTMLElement ? btn.dataset.tab : '';
+      document.getElementById(`tab-${tab}`)?.classList.add('active');
     });
   });
 
@@ -158,15 +165,18 @@ function bindImportExportEvents() {
 
   // File handlers
   document.getElementById('file-project-csv')?.addEventListener('change', (e) => {
-    handleCSVFile(e.target.files[0], 'projectOrders');
+    const input = /** @type {HTMLInputElement | null} */ (e.target);
+    handleCSVFile(input?.files?.[0], 'projectOrders');
   });
 
   document.getElementById('file-material-csv')?.addEventListener('change', (e) => {
-    handleCSVFile(e.target.files[0], 'materialOrders');
+    const input = /** @type {HTMLInputElement | null} */ (e.target);
+    handleCSVFile(input?.files?.[0], 'materialOrders');
   });
 
   document.getElementById('file-json-backup')?.addEventListener('change', (e) => {
-    handleJSONFile(e.target.files[0]);
+    const input = /** @type {HTMLInputElement | null} */ (e.target);
+    handleJSONFile(input?.files?.[0]);
   });
 
   // Export triggers
@@ -176,6 +186,7 @@ function bindImportExportEvents() {
 
   // Clear all
   document.getElementById('btn-clear-all')?.addEventListener('click', async () => {
+    if (!isAdmin()) return;
     const confirmed = await showConfirm(
       'Clear All Cloud Data',
       'This will permanently delete ALL your data in Firebase Cloud (projects, materials, customers, and invoices). This action CANNOT be undone!'
@@ -183,10 +194,13 @@ function bindImportExportEvents() {
     if (confirmed) {
       await clearStore('projectOrders');
       await clearStore('materialOrders');
+      await clearStore('assignmentOrders');
+      await clearStore('workTasks');
+      await clearStore('staffExpenses');
       await clearStore('customers');
       await clearStore('invoices');
       await clearStore('porterBatches');
-      showToast('All cloud data has been cleared');
+      showToast('All business & operational cloud data has been cleared');
     }
   });
 
@@ -221,7 +235,8 @@ function handleCSVFile(file, type) {
       pendingImportType = type;
       showImportPreview(pendingImportData, type);
     } catch (err) {
-      showToast('Failed to parse CSV: ' + err.message, 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to parse CSV: ' + msg, 'error');
     }
   };
   reader.readAsText(file);
@@ -233,7 +248,7 @@ function handleJSONFile(file) {
   const reader = new FileReader();
   reader.onload = async (e) => {
     try {
-      const jsonData = JSON.parse(e.target.result);
+      const jsonData = JSON.parse(String(e.target?.result || '{}'));
       if (!jsonData.data) {
         showToast('Invalid backup file format', 'error');
         return;
@@ -250,14 +265,15 @@ function handleJSONFile(file) {
         showToast(`Successfully imported ${total} records into Firebase Cloud!`, 'success');
       }
     } catch (err) {
-      showToast('Failed to parse JSON backup: ' + err.message, 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to parse JSON backup: ' + msg, 'error');
     }
   };
   reader.readAsText(file);
 }
 
 function mapProjectCSVData(rows) {
-  return rows.map((row, index) => {
+  return rows.map((row) => {
     const payment = parseCurrency(row['PAYMENT'] || row['payment'] || '0');
     const received = parseCurrency(row['RECEIVED'] || row['received'] || '0');
     const pending = parseCurrency(row['PENDING'] || row['pending'] || '0');
@@ -271,7 +287,7 @@ function mapProjectCSVData(rows) {
       payment,
       received,
       pending: pending || (payment - received),
-      orderDate: row['ORDER DATE'] || row['orderDate'] || new Date().toISOString().split('T')[0],
+      orderDate: row['ORDER DATE'] || row['orderDate'] || getLocalDateString(),
       dueDate: row['DUE DATE'] || row['dueDate'] || '',
       materialCost,
       miscExpenses,
@@ -296,7 +312,7 @@ function mapMaterialCSVData(rows) {
     return {
       customerName: (row['CUSTOMER NAME'] || row['customerName'] || '').trim(),
       orderType: (row['ORDER TYPE'] || row['orderType'] || 'Material Order').trim(),
-      orderDate: row['ORDER DATE'] || row['orderDate'] || new Date().toISOString().split('T')[0],
+      orderDate: row['ORDER DATE'] || row['orderDate'] || getLocalDateString(),
       materialItem: (row['MATERIAL / ITEM'] || row['materialItem'] || '').trim(),
       qty,
       unitPrice,
@@ -324,17 +340,14 @@ function showImportPreview(data, type) {
 
   countEl.textContent = `${data.length} valid rows found`;
 
-  let headers = [];
-  if (type === 'projectOrders') {
-    headers = ['Name', 'Project', 'Payment', 'Received', 'Order Date', 'Status'];
-  } else {
-    headers = ['Customer', 'Type', 'Item', 'Qty', 'Total', 'Status'];
-  }
+  const headers = type === 'projectOrders'
+    ? ['Name', 'Project', 'Payment', 'Received', 'Order Date', 'Status']
+    : ['Customer', 'Type', 'Item', 'Qty', 'Total', 'Status'];
 
   let html = `
     <table class="data-table">
       <thead>
-        <tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr>
+        <tr>${headers.map(h => `<th>${escapeHtml(h)}</th>`).join('')}</tr>
       </thead>
       <tbody>
   `;
@@ -344,23 +357,23 @@ function showImportPreview(data, type) {
     if (type === 'projectOrders') {
       html += `
         <tr>
-          <td>${row.name}</td>
-          <td>${row.projectName}</td>
+          <td>${escapeHtml(row.name)}</td>
+          <td>${escapeHtml(row.projectName)}</td>
           <td>₹${row.payment.toLocaleString('en-IN')}</td>
           <td>₹${row.received.toLocaleString('en-IN')}</td>
-          <td>${row.orderDate}</td>
-          <td><span class="badge badge-${row.status}">${row.status}</span></td>
+          <td>${escapeHtml(row.orderDate)}</td>
+          <td><span class="badge badge-${escapeHtml(row.status)}">${escapeHtml(row.status)}</span></td>
         </tr>
       `;
     } else {
       html += `
         <tr>
-          <td>${row.customerName}</td>
-          <td>${row.orderType}</td>
-          <td>${row.materialItem}</td>
-          <td>${row.qty}</td>
+          <td>${escapeHtml(row.customerName)}</td>
+          <td>${escapeHtml(row.orderType)}</td>
+          <td>${escapeHtml(row.materialItem)}</td>
+          <td>${escapeHtml(row.qty)}</td>
           <td>₹${row.totalPrice.toLocaleString('en-IN')}</td>
-          <td><span class="badge badge-${row.orderStatus}">${row.orderStatus}</span></td>
+          <td><span class="badge badge-${escapeHtml(row.orderStatus)}">${escapeHtml(row.orderStatus)}</span></td>
         </tr>
       `;
     }
@@ -376,7 +389,7 @@ function showImportPreview(data, type) {
 }
 
 async function confirmImport() {
-  if (!pendingImportData || pendingImportData.length === 0) return;
+  if (!isAdmin() || !pendingImportData || pendingImportData.length === 0) return;
 
   try {
     const count = await bulkAdd(pendingImportType, pendingImportData);
@@ -385,7 +398,8 @@ async function confirmImport() {
     pendingImportData = null;
     pendingImportType = '';
   } catch (err) {
-    showToast('Import failed: ' + err.message, 'error');
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast('Import failed: ' + msg, 'error');
   }
 }
 
@@ -413,7 +427,7 @@ async function exportProjectCSV() {
   }));
 
   const csv = toCSV(exportData);
-  downloadFile(csv, `project-orders-${new Date().toISOString().split('T')[0]}.csv`);
+  downloadFile(csv, `project-orders-${getLocalDateString()}.csv`);
   showToast('Project orders exported as CSV');
 }
 
@@ -444,13 +458,13 @@ async function exportMaterialCSV() {
   }));
 
   const csv = toCSV(exportData);
-  downloadFile(csv, `material-orders-${new Date().toISOString().split('T')[0]}.csv`);
+  downloadFile(csv, `material-orders-${getLocalDateString()}.csv`);
   showToast('Material orders exported as CSV');
 }
 
 async function exportFullBackup() {
   const data = await exportAllData();
   const json = JSON.stringify(data, null, 2);
-  downloadFile(json, `project-mafia-backup-${new Date().toISOString().split('T')[0]}.json`, 'application/json');
+  downloadFile(json, `project-mafia-backup-${getLocalDateString()}.json`, 'application/json');
   showToast('Full cloud backup downloaded');
 }

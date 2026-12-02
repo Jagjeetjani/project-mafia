@@ -1,8 +1,10 @@
+// @ts-check
 /**
  * Dashboard Page — Overview with charts and key metrics
  */
-import { getDashboardStats, getAll } from '../db.js';
-import { formatCurrency, formatCurrencyCompact, timeAgo, normalizeStatus, getStatusLabel } from '../utils.js';
+import { getDashboardStats } from '../db.js';
+import { formatCurrencyCompact, timeAgo, normalizeStatus, getStatusLabel, escapeHtml, isAlreadyBound } from '../utils.js';
+import { isAdmin } from '../auth.js';
 import Chart from 'chart.js/auto';
 
 let revenueChart = null;
@@ -71,10 +73,16 @@ export function renderDashboard() {
 }
 
 export async function initDashboard() {
+  if (!isAdmin()) return;
+  if (!document.getElementById('dashboard-stats')) return;
   const stats = await getDashboardStats();
 
-  // Render stats cards
+  const asgStats = stats.assignmentStats || { totalOrders: 0, totalRevenue: 0, totalProfit: 0, totalPending: 0, orders: [] };
+  const totalCustomerOrders = stats.projectStats.totalOrders + (stats.materialStats.directSalesCount ?? stats.materialStats.totalOrders) + asgStats.totalOrders;
+
+  // Render stats cards (re-verify DOM mount after async stats fetch)
   const statsGrid = document.getElementById('dashboard-stats');
+  if (!statsGrid || !isAdmin()) return;
   statsGrid.innerHTML = `
     <div class="stat-card">
       <div class="stat-card-header">
@@ -83,7 +91,7 @@ export async function initDashboard() {
         </div>
       </div>
       <div class="stat-card-label">Total Orders</div>
-      <div class="stat-card-value">${stats.projectStats.totalOrders + stats.materialStats.totalOrders}</div>
+      <div class="stat-card-value">${totalCustomerOrders}</div>
     </div>
     <div class="stat-card">
       <div class="stat-card-header">
@@ -100,7 +108,7 @@ export async function initDashboard() {
           <span class="material-icons-round">trending_up</span>
         </div>
       </div>
-      <div class="stat-card-label">Total Profit</div>
+      <div class="stat-card-label">Net Profit${stats.generalOverheadCost > 0 ? ' (After Overhead)' : ''}</div>
       <div class="stat-card-value" style="color: var(--text-success)">${formatCurrencyCompact(stats.combinedProfit)}</div>
     </div>
     <div class="stat-card">
@@ -136,8 +144,11 @@ export async function initDashboard() {
   renderCharts(stats);
   renderRecentActivity(stats);
 
-  // Refresh button
-  document.getElementById('btn-refresh-dashboard')?.addEventListener('click', initDashboard);
+  // Refresh button (bind once on static button across sync updates)
+  const refreshBtn = document.getElementById('btn-refresh-dashboard');
+  if (!isAlreadyBound(refreshBtn)) {
+    refreshBtn?.addEventListener('click', initDashboard);
+  }
 }
 
 function renderCharts(stats) {
@@ -157,32 +168,35 @@ function renderCharts(stats) {
     violet: 'rgba(139, 92, 246, 0.8)',
   };
 
+  const asgStats = stats.assignmentStats || { totalOrders: 0, totalRevenue: 0, totalProfit: 0, totalPending: 0, orders: [] };
+  const directMaterials = stats.materialStats.directSales || stats.materialStats.orders.filter(o => o.orderType !== 'Project Order' && !o.linkedProjectId);
+
   // Revenue Chart
-  const revenueCtx = document.getElementById('chart-revenue');
+  const revenueCtx = /** @type {HTMLCanvasElement | null} */ (document.getElementById('chart-revenue'));
   if (revenueCtx) {
     revenueChart = new Chart(revenueCtx, {
       type: 'bar',
       data: {
-        labels: ['Projects', 'Materials'],
+        labels: ['Projects', 'Materials (Direct)', 'Creative Orders'],
         datasets: [
           {
             label: 'Revenue',
-            data: [stats.projectStats.totalOrderValue, stats.materialStats.totalRevenue],
-            backgroundColor: [chartColors.purple, chartColors.violet],
+            data: [stats.projectStats.totalOrderValue, stats.materialStats.totalRevenue, asgStats.totalRevenue],
+            backgroundColor: [chartColors.purple, chartColors.violet, chartColors.blue],
             borderRadius: 8,
             barPercentage: 0.5,
           },
           {
             label: 'Profit',
-            data: [stats.projectStats.totalProfit, stats.materialStats.totalProfit],
-            backgroundColor: [chartColors.green, chartColors.green],
+            data: [stats.projectStats.totalProfit, stats.materialStats.totalProfit, asgStats.totalProfit],
+            backgroundColor: [chartColors.green, chartColors.green, chartColors.green],
             borderRadius: 8,
             barPercentage: 0.5,
           },
           {
             label: 'Pending',
-            data: [stats.projectStats.totalPending, stats.materialStats.totalPendingAmount],
-            backgroundColor: [chartColors.orange, chartColors.orange],
+            data: [stats.projectStats.totalPending, stats.materialStats.totalPendingAmount, asgStats.totalPending],
+            backgroundColor: [chartColors.orange, chartColors.orange, chartColors.orange],
             borderRadius: 8,
             barPercentage: 0.5,
           },
@@ -197,7 +211,7 @@ function renderCharts(stats) {
           },
           tooltip: {
             callbacks: {
-              label: (ctx) => `${ctx.dataset.label}: ₹${ctx.raw.toLocaleString('en-IN')}`,
+              label: (ctx) => `${ctx.dataset.label}: ₹${(Number(ctx.raw) || 0).toLocaleString('en-IN')}`,
             },
           },
         },
@@ -238,7 +252,7 @@ function renderCharts(stats) {
       return colorMap[ns] || chartColors.purple;
     });
 
-    statusChart = new Chart(statusCtx, {
+    statusChart = new Chart(/** @type {HTMLCanvasElement} */ (statusCtx), {
       type: 'doughnut',
       data: {
         labels: statusLabels.map(s => getStatusLabel(normalizeStatus(s))),
@@ -263,22 +277,21 @@ function renderCharts(stats) {
     });
   }
 
-  // Profit Trend Chart
+  // Profit Trend Chart (Project Orders + Direct Component Sales + Creative Orders only — excluding procurement tickets)
   const profitCtx = document.getElementById('chart-profit');
   if (profitCtx) {
-    // Group by month
-    const allOrders = [...stats.projectStats.orders, ...stats.materialStats.orders];
+    const allRevenueOrders = [...stats.projectStats.orders, ...directMaterials, ...asgStats.orders];
     const monthly = {};
 
-    allOrders.forEach(o => {
+    allRevenueOrders.forEach(o => {
       const date = o.orderDate || o.createdAt;
       if (!date) return;
       const d = new Date(date);
       if (isNaN(d.getTime())) return;
       const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
       if (!monthly[key]) monthly[key] = { revenue: 0, profit: 0 };
-      monthly[key].revenue += parseFloat(o.payment || o.totalPrice || 0);
-      monthly[key].profit += parseFloat(o.profit || o.netProfit || 0);
+      monthly[key].revenue += parseFloat(o.payment ?? o.totalPrice ?? 0) || 0;
+      monthly[key].profit += parseFloat(o.profit ?? o.netProfit ?? 0) || 0;
     });
 
     const sortedMonths = Object.keys(monthly).sort();
@@ -288,7 +301,7 @@ function renderCharts(stats) {
       return `${months[parseInt(mon) - 1]} ${y}`;
     });
 
-    profitChart = new Chart(profitCtx, {
+    profitChart = new Chart(/** @type {HTMLCanvasElement} */ (profitCtx), {
       type: 'line',
       data: {
         labels: monthLabels,
@@ -324,7 +337,7 @@ function renderCharts(stats) {
           },
           tooltip: {
             callbacks: {
-              label: (ctx) => `${ctx.dataset.label}: ₹${ctx.raw.toLocaleString('en-IN')}`,
+              label: (ctx) => `${ctx.dataset.label}: ₹${(Number(ctx.raw) || 0).toLocaleString('en-IN')}`,
             },
           },
         },
@@ -351,6 +364,7 @@ async function renderRecentActivity(stats) {
   const container = document.getElementById('recent-activity');
   if (!container) return;
 
+  const asgOrders = stats.assignmentStats?.orders || [];
   const allOrders = [
     ...stats.projectStats.orders.map(o => ({
       type: 'order',
@@ -366,10 +380,17 @@ async function renderRecentActivity(stats) {
       icon: 'shopping_cart',
       iconClass: 'material',
     })),
+    ...asgOrders.map(o => ({
+      type: 'assignment',
+      text: `Creative order: ${o.title || 'N/A'} — ${o.customerName}`,
+      time: o.updatedAt || o.createdAt || o.orderDate,
+      icon: 'draw',
+      iconClass: 'order',
+    })),
   ];
 
   // Sort by most recent
-  allOrders.sort((a, b) => new Date(b.time || 0) - new Date(a.time || 0));
+  allOrders.sort((a, b) => new Date(b.time || 0).getTime() - new Date(a.time || 0).getTime());
   const recent = allOrders.slice(0, 8);
 
   if (recent.length === 0) {
@@ -383,12 +404,12 @@ async function renderRecentActivity(stats) {
 
   container.innerHTML = recent.map(item => `
     <div class="activity-item">
-      <div class="activity-icon ${item.iconClass}">
-        <span class="material-icons-round">${item.icon}</span>
+      <div class="activity-icon ${escapeHtml(item.iconClass)}">
+        <span class="material-icons-round">${escapeHtml(item.icon)}</span>
       </div>
       <div class="activity-content">
-        <div class="activity-text">${item.text}</div>
-        <div class="activity-time">${timeAgo(item.time)}</div>
+        <div class="activity-text">${escapeHtml(item.text)}</div>
+        <div class="activity-time">${escapeHtml(timeAgo(item.time))}</div>
       </div>
     </div>
   `).join('');

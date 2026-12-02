@@ -7,10 +7,10 @@
 import {
   getWorkTasks, getTeamMembers, updateTaskStatus, addTaskComment,
   getStaffExpenses, getExpenseStats, settleStaffExpense,
-  add, update, remove, getById, getAll
+  add, update, remove, getAll, count
 } from '../db.js';
 import { getCurrentUser, isAdmin, isWorker } from '../auth.js';
-import { formatDate, formatCurrency, showToast, showConfirm, debounce } from '../utils.js';
+import { formatDate, formatCurrency, showToast, showConfirm, debounce, escapeHtml, sanitizeUrl, normalizeId, idsEqual, getDisplayId, isAlreadyBound, getLocalDateString, showPrompt } from '../utils.js';
 
 let currentTasks = [];
 let currentMembers = [];
@@ -30,7 +30,7 @@ export function renderWorkPortal() {
         <p class="page-subtitle">
           ${adminMode && adminViewMode === 'team_work' 
             ? 'Assign hardware builds, manage report assignments, and review worker deliverables' 
-            : `Welcome, ${user?.name || 'Staff'}. Track your assigned builds, access schematics, and submit deliverables.`}
+            : `Welcome, ${escapeHtml(user?.name || 'Staff')}. Track your assigned builds, access schematics, and submit deliverables.`}
         </p>
       </div>
       <div class="page-header-actions">
@@ -107,14 +107,13 @@ export function renderWorkPortal() {
 }
 
 export async function initWorkPortal() {
-  const user = getCurrentUser();
   currentMembers = await getTeamMembers();
 
   // Populate worker filter for admin in team mode
   const workerFilterEl = document.getElementById('task-worker-filter');
   if (workerFilterEl && isAdmin() && adminViewMode === 'team_work') {
     workerFilterEl.innerHTML = `<option value="">All Workers</option>` + 
-      currentMembers.map(m => `<option value="${m.id}">${m.name} (${m.specialty || m.role})</option>`).join('');
+      currentMembers.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)} (${escapeHtml(m.specialty || m.role)})</option>`).join('');
     workerFilterEl.value = workerFilter;
   }
 
@@ -130,11 +129,12 @@ async function loadTasks() {
   };
 
   // If worker, or admin in "my_work" mode: filter only tasks assigned to current user
+  const activeWorkerRef = user?.teamMemberId ?? user?.id ?? user?.uid;
   if (isWorker() && user) {
-    filters.workerId = user.id;
+    filters.workerId = activeWorkerRef;
   } else if (isAdmin()) {
     if (adminViewMode === 'my_work' && user) {
-      filters.workerId = user.id;
+      filters.workerId = activeWorkerRef;
     } else if (adminViewMode === 'team_work' && workerFilter) {
       filters.workerId = workerFilter;
     }
@@ -143,6 +143,16 @@ async function loadTasks() {
   currentTasks = await getWorkTasks(filters);
   renderTaskStats();
   renderTaskCards();
+  await updateWorkBadges();
+}
+
+async function updateWorkBadges() {
+  const totalTasks = await count('workTasks');
+  const badgeT = document.getElementById('badge-tasks');
+  const bottomT = document.getElementById('bottom-badge-tasks');
+  if (badgeT) badgeT.textContent = totalTasks;
+  if (bottomT) bottomT.textContent = totalTasks;
+  window.dispatchEvent(new CustomEvent('pm-badges-dirty'));
 }
 
 async function renderTaskStats() {
@@ -156,7 +166,7 @@ async function renderTaskStats() {
   const completed = currentTasks.filter(t => t.status === 'completed').length;
   const urgent = currentTasks.filter(t => t.priority === 'urgent' && t.status !== 'completed').length;
 
-  const expenseStats = await getExpenseStats(isAdmin() && adminViewMode === 'team_work' ? null : user?.id);
+  const expenseStats = await getExpenseStats(isAdmin() && adminViewMode === 'team_work' ? null : (user?.teamMemberId ?? user?.id ?? user?.uid));
 
   grid.innerHTML = `
     <div class="stat-card">
@@ -255,48 +265,50 @@ function renderTaskCards() {
       } else if (diffDays === 0 && !isCompleted) {
         dueBadge = `<span style="font-size:0.7rem; color:var(--text-warning); font-weight:700;">⚡ Due Today</span>`;
       } else if (diffDays > 0) {
-        dueBadge = `<span style="font-size:0.7rem; color:var(--text-secondary);">Due: ${formatDate(task.dueDate)}</span>`;
+        dueBadge = `<span style="font-size:0.7rem; color:var(--text-secondary);">Due: ${escapeHtml(formatDate(task.dueDate))}</span>`;
       }
     }
 
+    const safeDeliverableUrl = sanitizeUrl(task.deliverableLink);
+
     return `
-      <div class="task-card ${isReview ? 'review-card' : ''} ${isUrgent ? 'urgent-card' : ''}" data-id="${task.id}">
+      <div class="task-card ${isReview ? 'review-card' : ''} ${isUrgent ? 'urgent-card' : ''}" data-id="${escapeHtml(task.id)}">
         <div class="task-card-header">
           <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-            <span class="status-badge ${sInfo.class}" style="font-size:0.72rem;">${sInfo.label}</span>
+            <span class="status-badge ${escapeHtml(sInfo.class)}" style="font-size:0.72rem;">${escapeHtml(sInfo.label)}</span>
             <span class="badge ${isUrgent ? 'badge-urgent' : 'badge-type'}" style="font-size:0.68rem;">
-              ${isUrgent ? '🔥 URGENT' : (task.type || 'Hardware')}
+              ${isUrgent ? '🔥 URGENT' : escapeHtml(task.type || 'Hardware')}
             </span>
             ${task.projectId ? `
-              <span style="font-size:0.68rem; color:var(--accent-primary-light); font-weight:600;" title="Linked to Project Order #${task.projectId}">
-                (Project #${task.projectId})
+              <span style="font-size:0.68rem; color:var(--accent-primary-light); font-weight:600;" title="Linked to Project Order #${escapeHtml(task.projectId)}">
+                (Project #${escapeHtml(task.projectId)})
               </span>
             ` : ''}
             ${task.assignmentId ? `
-              <span style="font-size:0.68rem; color:var(--accent-purple); font-weight:600;" title="Linked to Creative Order #${task.assignmentId}">
-                (Creative #${task.assignmentId})
+              <span style="font-size:0.68rem; color:var(--accent-purple); font-weight:600;" title="Linked to Creative Order #${escapeHtml(task.assignmentId)}">
+                (Creative #${escapeHtml(task.assignmentId)})
               </span>
             ` : ''}
           </div>
 
           ${isAdmin() ? `
             <div class="row-actions">
-              <button title="Edit Task" class="btn-icon-sm edit-task" data-id="${task.id}">
+              <button title="Edit Task" class="btn-icon-sm edit-task" data-id="${escapeHtml(task.id)}">
                 <span class="material-icons-round" style="font-size:16px;">edit</span>
               </button>
-              <button title="Delete Task" class="btn-icon-sm delete-task" data-id="${task.id}" style="color:var(--text-danger);">
+              <button title="Delete Task" class="btn-icon-sm delete-task" data-id="${escapeHtml(task.id)}" style="color:var(--text-danger);">
                 <span class="material-icons-round" style="font-size:16px;">delete</span>
               </button>
             </div>
           ` : ''}
         </div>
 
-        <h3 class="task-card-title">${task.title || 'Untitled Task'}</h3>
+        <h3 class="task-card-title">${escapeHtml(task.title || 'Untitled Task')}</h3>
 
         ${isAdmin() && adminViewMode === 'team_work' ? `
           <div style="display:flex; align-items:center; gap:6px; margin: 8px 0; font-size:0.78rem; color:var(--text-secondary);">
             <span class="material-icons-round" style="font-size:15px; color:var(--accent-purple);">badge</span>
-            <span>Assigned to: <strong>${task.assignedToName || 'Unassigned'}</strong></span>
+            <span>Assigned to: <strong>${escapeHtml(task.assignedToName || 'Unassigned')}</strong></span>
           </div>
         ` : ''}
 
@@ -307,14 +319,14 @@ function renderTaskCards() {
         ${task.description ? `
           <div class="task-description">
             <strong style="display:block; font-size:0.72rem; color:var(--text-tertiary); margin-bottom:2px;">REQUIREMENTS / BRIEF:</strong>
-            ${task.description}
+            ${escapeHtml(task.description)}
           </div>
         ` : ''}
 
         ${task.adminNotes ? `
           <div class="task-admin-notes">
             <span class="material-icons-round" style="font-size:14px; vertical-align:middle; color:var(--accent-primary-light);">info</span>
-            <span><strong>Instructions:</strong> ${task.adminNotes}</span>
+            <span><strong>Instructions:</strong> ${escapeHtml(task.adminNotes)}</span>
           </div>
         ` : ''}
 
@@ -323,12 +335,21 @@ function renderTaskCards() {
             <div style="font-size:0.72rem; color:var(--text-tertiary); font-weight:600; margin-bottom:4px;">REFERENCE SCHEMATICS & PROMPTS:</div>
             <div style="display:flex; flex-direction:column; gap:4px;">
               ${task.referenceLinks.map(link => {
-                const url = typeof link === 'string' ? link : link.url;
-                const label = typeof link === 'object' && link.label ? link.label : url;
+                const rawUrl = typeof link === 'string' ? link : link?.url;
+                const safeUrl = sanitizeUrl(rawUrl);
+                const label = typeof link === 'object' && link?.label ? link.label : rawUrl;
+                if (!safeUrl) {
+                  return `
+                    <span class="task-link-pill" style="opacity:0.7;">
+                      <span class="material-icons-round" style="font-size:13px;">link_off</span>
+                      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:280px;">[Blocked unsafe URL]</span>
+                    </span>
+                  `;
+                }
                 return `
-                  <a href="${url}" target="_blank" rel="noopener noreferrer" class="task-link-pill">
+                  <a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="task-link-pill">
                     <span class="material-icons-round" style="font-size:13px;">link</span>
-                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:280px;">${label}</span>
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:280px;">${escapeHtml(label)}</span>
                   </a>
                 `;
               }).join('')}
@@ -342,15 +363,21 @@ function renderTaskCards() {
               <span class="material-icons-round" style="font-size:14px;">cloud_done</span>
               <span>SUBMITTED DELIVERABLE:</span>
             </div>
-            <a href="${task.deliverableLink}" target="_blank" rel="noopener noreferrer" style="font-size:0.8rem; color:var(--accent-primary-light); text-decoration:underline; word-break:break-all;">
-              ${task.deliverableLink}
-            </a>
-            ${task.workerNotes ? `<p style="font-size:0.75rem; color:var(--text-secondary); margin-top:4px;">"${task.workerNotes}"</p>` : ''}
+            ${safeDeliverableUrl ? `
+              <a href="${escapeHtml(safeDeliverableUrl)}" target="_blank" rel="noopener noreferrer" style="font-size:0.8rem; color:var(--accent-primary-light); text-decoration:underline; word-break:break-all;">
+                ${escapeHtml(task.deliverableLink)}
+              </a>
+            ` : `
+              <span style="font-size:0.8rem; color:var(--text-danger); word-break:break-all;">
+                [Blocked unsafe link]
+              </span>
+            `}
+            ${task.workerNotes ? `<p style="font-size:0.75rem; color:var(--text-secondary); margin-top:4px;">"${escapeHtml(task.workerNotes)}"</p>` : ''}
           </div>
         ` : ''}
 
         <div class="task-card-footer">
-          <button class="btn-ghost btn-sm view-comments-btn" data-id="${task.id}" style="color:var(--text-secondary); padding:4px 8px;">
+          <button class="btn-ghost btn-sm view-comments-btn" data-id="${escapeHtml(task.id)}" style="color:var(--text-secondary); padding:4px 8px;">
             <span class="material-icons-round" style="font-size:15px;">chat_bubble_outline</span>
             <span>${Array.isArray(task.comments) ? task.comments.length : 0} notes</span>
           </button>
@@ -358,16 +385,16 @@ function renderTaskCards() {
           <div>
             ${isAdmin() && isReview ? `
               <div style="display:flex; gap:6px;">
-                <button class="btn-secondary btn-sm admin-request-changes" data-id="${task.id}" style="border-color:var(--text-warning); color:var(--text-warning);">
+                <button class="btn-secondary btn-sm admin-request-changes" data-id="${escapeHtml(task.id)}" style="border-color:var(--text-warning); color:var(--text-warning);">
                   <span>Revision</span>
                 </button>
-                <button class="btn-primary btn-sm admin-approve-task" data-id="${task.id}" style="background:var(--accent-green); border:none;">
+                <button class="btn-primary btn-sm admin-approve-task" data-id="${escapeHtml(task.id)}" style="background:var(--accent-green); border:none;">
                   <span class="material-icons-round" style="font-size:15px;">check</span>
                   <span>Approve</span>
                 </button>
               </div>
             ` : `
-              <button class="btn-primary btn-sm update-work-btn" data-id="${task.id}">
+              <button class="btn-primary btn-sm update-work-btn" data-id="${escapeHtml(task.id)}">
                 <span class="material-icons-round" style="font-size:15px;">${isCompleted ? 'visibility' : 'upload_file'}</span>
                 <span>${isCompleted ? 'View Work' : (isReview ? 'Update Submission' : 'Submit / Update')}</span>
               </button>
@@ -380,6 +407,9 @@ function renderTaskCards() {
 }
 
 function bindWorkEvents() {
+  const container = document.getElementById('tasks-container');
+  if (isAlreadyBound(container)) return;
+
   // Admin View Mode Toggle (My Work vs All Team)
   document.querySelectorAll('#admin-work-toggle .segment-btn').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -443,21 +473,21 @@ function bindWorkEvents() {
     const deleteBtn = e.target.closest('.delete-task');
 
     if (updateBtn) {
-      const id = parseInt(updateBtn.dataset.id, 10);
-      const task = currentTasks.find(t => t.id === id);
+      const id = normalizeId(updateBtn.dataset.id);
+      const task = currentTasks.find(t => idsEqual(t.id, id));
       if (task) openSubmitDeliverableModal(task);
       return;
     }
 
     if (commentsBtn) {
-      const id = parseInt(commentsBtn.dataset.id, 10);
-      const task = currentTasks.find(t => t.id === id);
+      const id = normalizeId(commentsBtn.dataset.id);
+      const task = currentTasks.find(t => idsEqual(t.id, id));
       if (task) openCommentsModal(task);
       return;
     }
 
     if (approveBtn && isAdmin()) {
-      const id = parseInt(approveBtn.dataset.id, 10);
+      const id = normalizeId(approveBtn.dataset.id);
       const confirmed = await showConfirm('Approve Task', 'Approve this work as Completed?');
       if (confirmed) {
         await updateTaskStatus(id, 'completed');
@@ -468,8 +498,13 @@ function bindWorkEvents() {
     }
 
     if (revisionBtn && isAdmin()) {
-      const id = parseInt(revisionBtn.dataset.id, 10);
-      const note = prompt('Enter revision feedback for worker:');
+      const id = normalizeId(revisionBtn.dataset.id);
+      const note = await showPrompt({
+        title: 'Request Revision',
+        label: 'Revision Feedback for Worker',
+        placeholder: 'Describe changes needed...',
+        confirmText: 'Send Revision'
+      });
       if (note) {
         const user = getCurrentUser();
         await addTaskComment(id, user?.name || 'Admin', `🚨 Revision requested: ${note}`);
@@ -481,14 +516,14 @@ function bindWorkEvents() {
     }
 
     if (editBtn && isAdmin()) {
-      const id = parseInt(editBtn.dataset.id, 10);
-      const task = currentTasks.find(t => t.id === id);
+      const id = normalizeId(editBtn.dataset.id);
+      const task = currentTasks.find(t => idsEqual(t.id, id));
       if (task) openTaskModal(task);
       return;
     }
 
     if (deleteBtn && isAdmin()) {
-      const id = parseInt(deleteBtn.dataset.id, 10);
+      const id = normalizeId(deleteBtn.dataset.id);
       const confirmed = await showConfirm('Delete Task', 'Are you sure you want to delete this task?');
       if (confirmed) {
         await remove('workTasks', id);
@@ -509,8 +544,41 @@ export async function openLogExpenseModal(linkedProjectId = null) {
   if (!overlay || !container) return;
 
   const user = getCurrentUser();
-  const allProjects = await getAll('projectOrders');
-  const allAssignments = await getAll('assignmentOrders');
+  let projectOptions;
+  let assignmentOptions;
+
+  if (isAdmin()) {
+    const [allProjects, allAssignments] = await Promise.all([
+      getAll('projectOrders'),
+      getAll('assignmentOrders')
+    ]);
+    projectOptions = allProjects.map(p => ({
+      id: p.id,
+      displayId: getDisplayId(p),
+      title: p.projectName || p.name || 'Hardware Project'
+    }));
+    assignmentOptions = allAssignments.map(a => ({
+      id: a.id,
+      displayId: getDisplayId(a),
+      title: a.title || 'Creative Order'
+    }));
+  } else {
+    const indexedOrders = await getAll('orderIndex');
+    projectOptions = indexedOrders
+      .filter(item => item.kind === 'project')
+      .map(item => ({
+        id: item.orderId ?? String(item.id).replace(/^prj_/, ''),
+        displayId: getDisplayId({ id: item.orderId ?? item.id, displayId: item.displayId }),
+        title: item.title || 'Hardware Project'
+      }));
+    assignmentOptions = indexedOrders
+      .filter(item => item.kind === 'assignment')
+      .map(item => ({
+        id: item.orderId ?? String(item.id).replace(/^asg_/, ''),
+        displayId: getDisplayId({ id: item.orderId ?? item.id, displayId: item.displayId }),
+        title: item.title || 'Creative Order'
+      }));
+  }
 
   container.innerHTML = `
     <div class="modal-header">
@@ -556,10 +624,10 @@ export async function openLogExpenseModal(linkedProjectId = null) {
             <select class="form-select" name="linkedOrderId">
               <option value="">— Select Order —</option>
               <optgroup label="Hardware Project Orders">
-                ${allProjects.map(p => `<option value="proj_${p.id}" ${linkedProjectId === p.id ? 'selected' : ''}>#${p.id} — ${p.projectName || p.name}</option>`).join('')}
+                ${projectOptions.map(p => `<option value="proj_${escapeHtml(p.id)}" ${idsEqual(linkedProjectId, p.id) ? 'selected' : ''}>#${escapeHtml(p.displayId)} — ${escapeHtml(p.title)}</option>`).join('')}
               </optgroup>
               <optgroup label="Creative & Assignment Orders">
-                ${allAssignments.map(a => `<option value="assign_${a.id}">#${a.id} — ${a.title}</option>`).join('')}
+                ${assignmentOptions.map(a => `<option value="assign_${escapeHtml(a.id)}">#${escapeHtml(a.displayId)} — ${escapeHtml(a.title)}</option>`).join('')}
               </optgroup>
             </select>
           </div>
@@ -609,8 +677,15 @@ export async function openLogExpenseModal(linkedProjectId = null) {
     let linkedProjectId = null;
     let linkedAssignmentId = null;
     if (isProject && linkedVal) {
-      if (linkedVal.startsWith('proj_')) linkedProjectId = parseInt(linkedVal.replace('proj_', ''), 10);
-      else if (linkedVal.startsWith('assign_')) linkedAssignmentId = parseInt(linkedVal.replace('assign_', ''), 10);
+      if (linkedVal.startsWith('proj_')) linkedProjectId = normalizeId(linkedVal.replace('proj_', ''));
+      else if (linkedVal.startsWith('assign_')) linkedAssignmentId = normalizeId(linkedVal.replace('assign_', ''));
+    }
+
+    const rawBillUrl = form.billUrl.value.trim();
+    const safeBillUrl = rawBillUrl ? sanitizeUrl(rawBillUrl) : '';
+    if (rawBillUrl && !safeBillUrl) {
+      showToast('Receipt link must be a valid http:// or https:// URL', 'error');
+      return;
     }
 
     const expenseData = {
@@ -620,11 +695,12 @@ export async function openLogExpenseModal(linkedProjectId = null) {
       linkedProjectId,
       linkedAssignmentId,
       description: form.description.value.trim(),
-      billUrl: form.billUrl.value.trim(),
+      billUrl: safeBillUrl,
       status: 'pending', // pending, reimbursed
-      workerId: user?.id || 1,
-      workerName: user?.name || 'Staff',
-      date: new Date().toISOString().split('T')[0],
+      authUid: user?.uid || null,
+      workerId: user?.teamMemberId ?? user?.id ?? user?.uid ?? null,
+      workerName: user?.fullName || user?.name || 'Staff',
+      date: getLocalDateString(),
       createdAt: new Date().toISOString()
     };
 
@@ -648,11 +724,14 @@ export async function openTeamExpensesModal(filterWorkerId = null) {
   if (!overlay || !container) return;
 
   const adminMode = isAdmin();
-  const expenses = await getStaffExpenses(filterWorkerId ? { workerId: filterWorkerId } : {});
+  const effectiveWorkerId = adminMode ? filterWorkerId : (getCurrentUser()?.id || null);
+  if (!adminMode && !effectiveWorkerId) return;
+
+  const expenses = await getStaffExpenses(effectiveWorkerId ? { workerId: effectiveWorkerId } : {});
 
   container.innerHTML = `
     <div class="modal-header">
-      <h2><span class="material-icons-round" style="color:var(--accent-primary-light); vertical-align:middle;">receipt_long</span> ${filterWorkerId ? 'My Expenses & Reimbursements' : 'Team Expense Claims'}</h2>
+      <h2><span class="material-icons-round" style="color:var(--accent-primary-light); vertical-align:middle;">receipt_long</span> ${effectiveWorkerId ? 'My Expenses & Reimbursements' : 'Team Expense Claims'}</h2>
       <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
     </div>
     <div class="modal-body" style="max-height:75vh; overflow-y:auto;">
@@ -674,21 +753,23 @@ export async function openTeamExpensesModal(filterWorkerId = null) {
               </tr>
             </thead>
             <tbody>
-              ${expenses.map(exp => `
-                <tr data-exp-id="${exp.id}">
-                  <td>${formatDate(exp.date)}</td>
-                  <td><strong>${exp.workerName}</strong></td>
-                  <td><span class="badge badge-type" style="font-size:0.68rem;">${exp.category}</span></td>
+              ${expenses.map(exp => {
+                const safeExpBill = sanitizeUrl(exp.billUrl);
+                return `
+                <tr data-exp-id="${escapeHtml(exp.id)}">
+                  <td>${escapeHtml(formatDate(exp.date))}</td>
+                  <td><strong>${escapeHtml(exp.workerName)}</strong></td>
+                  <td><span class="badge badge-type" style="font-size:0.68rem;">${escapeHtml(exp.category)}</span></td>
                   <td>
-                    <div>${exp.description}</div>
-                    ${exp.billUrl ? `<a href="${exp.billUrl}" target="_blank" style="font-size:0.7rem; color:var(--accent-primary-light); text-decoration:underline;">View Receipt</a>` : ''}
+                    <div>${escapeHtml(exp.description)}</div>
+                    ${safeExpBill ? `<a href="${escapeHtml(safeExpBill)}" target="_blank" rel="noopener noreferrer" style="font-size:0.7rem; color:var(--accent-primary-light); text-decoration:underline;">View Receipt</a>` : ''}
                   </td>
                   <td>
-                    ${exp.linkedProjectId ? `<span style="color:var(--accent-purple);">Project #${exp.linkedProjectId}</span>` : ''}
-                    ${exp.linkedAssignmentId ? `<span style="color:var(--accent-primary-light);">Creative #${exp.linkedAssignmentId}</span>` : ''}
+                    ${exp.linkedProjectId ? `<span style="color:var(--accent-purple);">Project #${escapeHtml(exp.linkedProjectId)}</span>` : ''}
+                    ${exp.linkedAssignmentId ? `<span style="color:var(--accent-primary-light);">Creative #${escapeHtml(exp.linkedAssignmentId)}</span>` : ''}
                     ${!exp.linkedProjectId && !exp.linkedAssignmentId ? '<span style="color:var(--text-tertiary);">General Overhead</span>' : ''}
                   </td>
-                  <td class="cell-money" style="font-weight:700;">${formatCurrency(exp.amount)}</td>
+                  <td class="cell-money" style="font-weight:700;">${escapeHtml(formatCurrency(exp.amount))}</td>
                   <td>
                     <span class="status-badge ${exp.status === 'reimbursed' ? 'delivered' : 'pending'}" style="font-size:0.68rem;">
                       ${exp.status === 'reimbursed' ? 'Reimbursed' : 'Pending Claim'}
@@ -697,14 +778,15 @@ export async function openTeamExpensesModal(filterWorkerId = null) {
                   ${adminMode ? `
                     <td>
                       ${exp.status !== 'reimbursed' ? `
-                        <button class="btn-primary btn-xs btn-settle-expense" data-id="${exp.id}">
+                        <button class="btn-primary btn-xs btn-settle-expense" data-id="${escapeHtml(exp.id)}">
                           <span>Settle / Paid</span>
                         </button>
                       ` : '<span style="font-size:0.7rem; color:var(--text-success);">Settled</span>'}
                     </td>
                   ` : ''}
                 </tr>
-              `).join('')}
+              `;
+              }).join('')}
             </tbody>
           </table>
         </div>
@@ -720,14 +802,15 @@ export async function openTeamExpensesModal(filterWorkerId = null) {
   document.getElementById('modal-close')?.addEventListener('click', closeFn);
   document.getElementById('modal-close-footer')?.addEventListener('click', closeFn);
 
-  // Settle expense handler
+  // Settle expense handler (Admin only)
   container.querySelectorAll('.btn-settle-expense').forEach(btn => {
     btn.addEventListener('click', async () => {
-      const expId = parseInt(btn.dataset.id, 10);
+      if (!isAdmin()) return;
+      const expId = normalizeId(btn.dataset.id);
       try {
         await settleStaffExpense(expId);
         showToast('Expense marked as Reimbursed!', 'success');
-        openTeamExpensesModal(filterWorkerId);
+        openTeamExpensesModal(effectiveWorkerId);
         renderTaskStats();
       } catch (err) {
         showToast('Error settling expense: ' + err.message, 'error');
@@ -752,13 +835,13 @@ function openSubmitDeliverableModal(task) {
     <form id="submit-deliverable-form">
       <div class="modal-body">
         <div style="background:var(--bg-tertiary); padding:12px; border-radius:var(--radius-md); margin-bottom:16px;">
-          <strong style="color:var(--text-primary); font-size:0.95rem; display:block;">${task.title}</strong>
-          <span style="font-size:0.75rem; color:var(--text-secondary);">${task.type || 'Hardware'} • Assigned to ${task.assignedToName || 'You'}</span>
+          <strong style="color:var(--text-primary); font-size:0.95rem; display:block;">${escapeHtml(task.title)}</strong>
+          <span style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(task.type || 'Hardware')} • Assigned to ${escapeHtml(task.assignedToName || 'You')}</span>
         </div>
 
         <div class="form-group" style="margin-bottom:14px;">
           <label class="form-label">Deliverable URL (Google Drive, GitHub repo, Video Demo)</label>
-          <input class="form-input" type="url" name="deliverableLink" value="${task.deliverableLink || ''}" placeholder="https://drive.google.com/... or https://github.com/..." required />
+          <input class="form-input" type="url" name="deliverableLink" value="${escapeHtml(task.deliverableLink || '')}" placeholder="https://drive.google.com/... or https://github.com/..." required />
           <div style="font-size:0.7rem; color:var(--text-tertiary); margin-top:3px;">
             Paste shareable link to completed code, CAD files, report documents, or testing videos.
           </div>
@@ -766,7 +849,7 @@ function openSubmitDeliverableModal(task) {
 
         <div class="form-group" style="margin-bottom:14px;">
           <label class="form-label">Worker Notes / Assembly Summary</label>
-          <textarea class="form-input" name="workerNotes" rows="3" placeholder="e.g. Code verified on breadboard. Sensors calibrated. Pin configuration attached.">${task.workerNotes || ''}</textarea>
+          <textarea class="form-input" name="workerNotes" rows="3" placeholder="e.g. Code verified on breadboard. Sensors calibrated. Pin configuration attached.">${escapeHtml(task.workerNotes || '')}</textarea>
         </div>
 
         <div class="form-group">
@@ -797,7 +880,12 @@ function openSubmitDeliverableModal(task) {
   document.getElementById('submit-deliverable-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const form = e.target;
-    const deliverableLink = form.deliverableLink.value.trim();
+    const rawDeliverable = form.deliverableLink.value.trim();
+    const deliverableLink = sanitizeUrl(rawDeliverable);
+    if (!deliverableLink) {
+      showToast('Deliverable link must be a valid http:// or https:// URL', 'error');
+      return;
+    }
     const workerNotes = form.workerNotes.value.trim();
     const status = form.status.value;
 
@@ -828,17 +916,17 @@ function openCommentsModal(task) {
     return comments.map(c => `
       <div style="background:var(--bg-tertiary); padding:10px 12px; border-radius:var(--radius-md); margin-bottom:8px; border:1px solid var(--border-primary);">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-          <strong style="font-size:0.78rem; color:var(--accent-primary-light);">${c.author || 'User'}</strong>
-          <span style="font-size:0.68rem; color:var(--text-tertiary);">${c.time ? formatDate(c.time) : ''}</span>
+          <strong style="font-size:0.78rem; color:var(--accent-primary-light);">${escapeHtml(c.author || 'User')}</strong>
+          <span style="font-size:0.68rem; color:var(--text-tertiary);">${c.time ? escapeHtml(formatDate(c.time)) : ''}</span>
         </div>
-        <p style="font-size:0.82rem; color:var(--text-primary); margin:0;">${c.text}</p>
+        <p style="font-size:0.82rem; color:var(--text-primary); margin:0;">${escapeHtml(c.text)}</p>
       </div>
     `).join('');
   };
 
   container.innerHTML = `
     <div class="modal-header">
-      <h2><span class="material-icons-round" style="color:var(--accent-purple); vertical-align:middle;">chat</span> Task Notes — ${task.title}</h2>
+      <h2><span class="material-icons-round" style="color:var(--accent-purple); vertical-align:middle;">chat</span> Task Notes — ${escapeHtml(task.title)}</h2>
       <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
     </div>
     <div class="modal-body">
@@ -884,6 +972,10 @@ function openCommentsModal(task) {
  * Admin Create / Edit Standalone Task Modal
  */
 async function openTaskModal(task = null) {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
@@ -902,7 +994,7 @@ async function openTaskModal(task = null) {
         <div class="form-grid">
           <div class="form-group full-width">
             <label class="form-label">Task Title / Assignment Name *</label>
-            <input class="form-input" type="text" name="title" value="${task?.title || ''}" placeholder="e.g. Smart Irrigation ESP32 Assembly or Lab Report 4th Sem" required />
+            <input class="form-input" type="text" name="title" value="${escapeHtml(task?.title || '')}" placeholder="e.g. Smart Irrigation ESP32 Assembly or Lab Report 4th Sem" required />
           </div>
 
           <div class="form-group">
@@ -910,8 +1002,8 @@ async function openTaskModal(task = null) {
             <select class="form-input" name="assignedToId" required>
               <option value="">Select Worker</option>
               ${members.map(m => `
-                <option value="${m.id}" ${task?.assignedToId === m.id ? 'selected' : ''}>
-                  ${m.name} (${m.specialty || m.role})
+                <option value="${escapeHtml(m.id)}" ${idsEqual(task?.assignedToId, m.id) ? 'selected' : ''}>
+                  ${escapeHtml(m.name)} (${escapeHtml(m.specialty || m.role)})
                 </option>
               `).join('')}
             </select>
@@ -933,15 +1025,15 @@ async function openTaskModal(task = null) {
               <option value="">None (Independent Task)</option>
               <optgroup label="Hardware Projects">
                 ${allProjects.map(p => `
-                  <option value="proj_${p.id}" ${task?.projectId === p.id ? 'selected' : ''}>
-                    #${p.id} — ${p.projectName || p.name}
+                  <option value="proj_${escapeHtml(p.id)}" ${idsEqual(task?.projectId, p.id) ? 'selected' : ''}>
+                    #${escapeHtml(getDisplayId(p))} — ${escapeHtml(p.projectName || p.name)}
                   </option>
                 `).join('')}
               </optgroup>
               <optgroup label="Creative & Assignments">
                 ${allAssignments.map(a => `
-                  <option value="assign_${a.id}" ${task?.assignmentId === a.id ? 'selected' : ''}>
-                    #${a.id} — ${a.title}
+                  <option value="assign_${escapeHtml(a.id)}" ${idsEqual(task?.assignmentId, a.id) ? 'selected' : ''}>
+                    #${escapeHtml(getDisplayId(a))} — ${escapeHtml(a.title)}
                   </option>
                 `).join('')}
               </optgroup>
@@ -959,7 +1051,7 @@ async function openTaskModal(task = null) {
 
           <div class="form-group">
             <label class="form-label">Worker Due Date</label>
-            <input class="form-input" type="date" name="dueDate" value="${task?.dueDate || ''}" />
+            <input class="form-input" type="date" name="dueDate" value="${escapeHtml(task?.dueDate || '')}" />
           </div>
 
           <div class="form-group">
@@ -974,17 +1066,17 @@ async function openTaskModal(task = null) {
 
           <div class="form-group full-width">
             <label class="form-label">Reference Schematics / Files Link (Drive, GitHub, PDF)</label>
-            <input class="form-input" type="url" name="referenceLink" value="${(task?.referenceLinks && task.referenceLinks[0]) || ''}" placeholder="https://drive.google.com/... or https://github.com/..." />
+            <input class="form-input" type="url" name="referenceLink" value="${escapeHtml((task?.referenceLinks && task.referenceLinks[0]) || '')}" placeholder="https://drive.google.com/... or https://github.com/..." />
           </div>
 
           <div class="form-group full-width">
             <label class="form-label">Customer Requirements / Technical Specifications</label>
-            <textarea class="form-input" name="description" rows="2" placeholder="Functional requirements for the worker (no financial details)...">${task?.description || ''}</textarea>
+            <textarea class="form-input" name="description" rows="2" placeholder="Functional requirements for the worker (no financial details)...">${escapeHtml(task?.description || '')}</textarea>
           </div>
 
           <div class="form-group full-width">
             <label class="form-label">Admin Special Instructions / Pinout Notes</label>
-            <textarea class="form-input" name="adminNotes" rows="2" placeholder="e.g. Ensure pin D4 is used for relay, solder capacitor across VCC/GND">${task?.adminNotes || ''}</textarea>
+            <textarea class="form-input" name="adminNotes" rows="2" placeholder="e.g. Ensure pin D4 is used for relay, solder capacitor across VCC/GND">${escapeHtml(task?.adminNotes || '')}</textarea>
           </div>
         </div>
       </div>
@@ -1007,21 +1099,27 @@ async function openTaskModal(task = null) {
   document.getElementById('admin-task-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const form = e.target;
-    const workerId = parseInt(form.assignedToId.value, 10);
-    const worker = members.find(m => m.id === workerId);
+    const workerId = form.assignedToId.value ? normalizeId(form.assignedToId.value) : null;
+    const worker = members.find(m => idsEqual(m.id, workerId));
     const linkedVal = form.linkedOrderId.value;
-    const refLink = form.referenceLink.value.trim();
+    const rawRefLink = form.referenceLink.value.trim();
+    const refLink = rawRefLink ? sanitizeUrl(rawRefLink) : '';
+    if (rawRefLink && !refLink) {
+      showToast('Reference link must be a valid http:// or https:// URL', 'error');
+      return;
+    }
 
     let projId = null;
     let assignId = null;
     if (linkedVal) {
-      if (linkedVal.startsWith('proj_')) projId = parseInt(linkedVal.replace('proj_', ''), 10);
-      else if (linkedVal.startsWith('assign_')) assignId = parseInt(linkedVal.replace('assign_', ''), 10);
+      if (linkedVal.startsWith('proj_')) projId = normalizeId(linkedVal.replace('proj_', ''));
+      else if (linkedVal.startsWith('assign_')) assignId = normalizeId(linkedVal.replace('assign_', ''));
     }
 
     const taskData = {
       title: form.title.value.trim(),
-      assignedToId: workerId,
+      assignedToId: worker ? worker.id : workerId,
+      assignedAuthUid: worker?.authUid || null,
       assignedToName: worker ? worker.name : 'Unknown',
       assignedBy: 'Admin',
       type: form.type.value,
@@ -1039,6 +1137,7 @@ async function openTaskModal(task = null) {
     try {
       if (task) {
         taskData.id = task.id;
+        if (task.displayId !== undefined) taskData.displayId = task.displayId;
         taskData.createdAt = task.createdAt || new Date().toISOString();
         taskData.deliverableLink = task.deliverableLink || '';
         taskData.workerNotes = task.workerNotes || '';

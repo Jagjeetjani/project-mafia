@@ -2,9 +2,9 @@
  * Porter Delivery Batches & Allocation Page
  * Matches user's exact spreadsheet for batching wholesaler deliveries & dynamic per-order cost division
  */
-import { getPorterBatches, getAll, add, update, remove, syncPorterBatchAllocation } from '../db.js';
-import { formatCurrency, formatDate, showToast, showConfirm, formatDateForInput } from '../utils.js';
-import { openLotPdfModal } from './materials.js';
+import { getPorterBatches, add, update, remove, restoreFromTrash, syncPorterBatchAllocation, count } from '../db.js';
+import { formatCurrency, formatDate, showToast, showConfirm, showUndoToast, formatDateForInput, escapeHtml, normalizeId, idsEqual, isAlreadyBound, getLocalDateString } from '../utils.js';
+import { isAdmin } from '../auth.js';
 
 let currentBatches = [];
 let searchQuery = '';
@@ -69,6 +69,7 @@ export function renderPorterBatches() {
 }
 
 export async function initPorterBatches() {
+  if (!isAdmin()) return;
   await loadBatches();
   bindBatchEvents();
 }
@@ -86,6 +87,16 @@ async function loadBatches() {
 
   renderBatchStats(allBatches);
   renderBatchTable();
+  await updateBatchBadges(allBatches.length);
+}
+
+async function updateBatchBadges(totalCount) {
+  const n = typeof totalCount === 'number' ? totalCount : await count('porterBatches');
+  const badge = document.getElementById('badge-batches');
+  const bottomBadge = document.getElementById('bottom-badge-batches');
+  if (badge) badge.textContent = n;
+  if (bottomBadge) bottomBadge.textContent = n;
+  window.dispatchEvent(new CustomEvent('pm-badges-dirty'));
 }
 
 function renderBatchStats(allBatches) {
@@ -159,39 +170,39 @@ function renderBatchTable() {
 
   tbody.innerHTML = currentBatches.map(b => `
     <tr>
-      <td class="cell-name"><strong style="color:var(--accent-purple)">${b.lotId}</strong></td>
-      <td class="cell-secondary">${formatDate(b.date)}</td>
-      <td>${b.wholesaler || 'Rajindra Electronics'}</td>
-      <td class="cell-money" style="font-weight:600; color:var(--accent-orange);">${formatCurrency(b.totalPorterCharge)}</td>
+      <td class="cell-name"><strong style="color:var(--accent-purple)">${escapeHtml(b.lotId)}</strong></td>
+      <td class="cell-secondary">${escapeHtml(formatDate(b.date))}</td>
+      <td>${escapeHtml(b.wholesaler || 'Rajindra Electronics')}</td>
+      <td class="cell-money" style="font-weight:600; color:var(--accent-orange);">${escapeHtml(formatCurrency(b.totalPorterCharge))}</td>
       <td>
         <span class="badge" style="background:rgba(124,58,237,0.15); color:var(--accent-purple); padding:3px 10px; border-radius:12px; font-weight:600;">
-          ${b.ordersCount || 0} orders
+          ${escapeHtml(b.ordersCount || 0)} orders
         </span>
       </td>
-      <td class="cell-money"><strong>${formatCurrency(b.deliveryCostPerOrder)}</strong></td>
+      <td class="cell-money"><strong>${escapeHtml(formatCurrency(b.deliveryCostPerOrder))}</strong></td>
       <td>
-        <span class="status-pill status-${(b.deliveryStatus || 'delivered').toLowerCase().replace(' ', '-')}">
-          ${b.deliveryStatus || 'Delivered'}
+        <span class="status-pill status-${escapeHtml((b.deliveryStatus || 'delivered').toLowerCase().replace(/\s+/g, '-'))}">
+          ${escapeHtml(b.deliveryStatus || 'Delivered')}
         </span>
       </td>
       <td>
         <span style="font-size:0.8rem; color:var(--text-secondary); background:var(--bg-tertiary); padding:2px 8px; border-radius:4px; border:1px solid var(--border-secondary);">
-          ${b.allocationMode || 'Equal Split'}
+          ${escapeHtml(b.allocationMode || 'Equal Split')}
         </span>
       </td>
-      <td class="cell-money" style="color:var(--text-secondary)">${formatCurrency(b.totalWholesaleCost)}</td>
+      <td class="cell-money" style="color:var(--text-secondary)">${escapeHtml(formatCurrency(b.totalWholesaleCost))}</td>
       <td>
         <div class="row-actions">
-          <button title="Print Multi-Page Packet & Numbered Lists" class="btn-print-lot-packet" data-lot="${b.lotId}" style="color:var(--accent-purple)">
+          <button title="Print Multi-Page Packet & Numbered Lists" class="btn-print-lot-packet" data-lot="${escapeHtml(b.lotId)}" style="color:var(--accent-purple)">
             <span class="material-icons-round">print</span>
           </button>
-          <button title="Auto-Sync & Re-Split to Orders" class="btn-sync-batch" data-lot="${b.lotId}" style="color:var(--accent-green)">
+          <button title="Auto-Sync & Re-Split to Orders" class="btn-sync-batch" data-lot="${escapeHtml(b.lotId)}" style="color:var(--accent-green)">
             <span class="material-icons-round">sync</span>
           </button>
-          <button title="Edit Batch" class="btn-edit-batch" data-id="${b.id}">
+          <button title="Edit Batch" class="btn-edit-batch" data-id="${escapeHtml(b.id)}">
             <span class="material-icons-round">edit</span>
           </button>
-          <button title="Delete" class="delete btn-delete-batch" data-id="${b.id}">
+          <button title="Delete" class="delete btn-delete-batch" data-id="${escapeHtml(b.id)}">
             <span class="material-icons-round">delete</span>
           </button>
         </div>
@@ -201,29 +212,38 @@ function renderBatchTable() {
 }
 
 function bindBatchEvents() {
+  const tbody = document.getElementById('batches-tbody');
+  if (isAlreadyBound(tbody)) return;
+
   document.getElementById('btn-add-batch')?.addEventListener('click', () => {
     openBatchModal();
   });
 
   document.getElementById('batch-search')?.addEventListener('input', (e) => {
-    searchQuery = e.target.value.trim().toLowerCase();
+    const input = /** @type {HTMLInputElement | null} */ (e.target);
+    searchQuery = (input?.value || '').trim().toLowerCase();
     loadBatches();
   });
 
   document.getElementById('batch-status-filter')?.addEventListener('change', (e) => {
-    statusFilter = e.target.value;
+    const select = /** @type {HTMLSelectElement | null} */ (e.target);
+    statusFilter = select?.value || '';
     loadBatches();
   });
 
   document.getElementById('batches-tbody')?.addEventListener('click', async (e) => {
-    const printBtn = e.target.closest('.btn-print-lot-packet');
-    const syncBtn = e.target.closest('.btn-sync-batch');
-    const editBtn = e.target.closest('.btn-edit-batch');
-    const deleteBtn = e.target.closest('.btn-delete-batch');
+    const target = e.target instanceof Element ? e.target : null;
+    const printBtn = /** @type {HTMLElement | null} */ (target?.closest('.btn-print-lot-packet'));
+    const syncBtn = /** @type {HTMLButtonElement | null} */ (target?.closest('.btn-sync-batch'));
+    const editBtn = /** @type {HTMLElement | null} */ (target?.closest('.btn-edit-batch'));
+    const deleteBtn = /** @type {HTMLElement | null} */ (target?.closest('.btn-delete-batch'));
 
     if (printBtn) {
       const lotId = printBtn.dataset.lot;
-      if (lotId) openLotPdfModal(lotId);
+      if (lotId) {
+        const { openLotPdfModal } = await import('./materials.js');
+        openLotPdfModal(lotId);
+      }
       return;
     }
 
@@ -235,36 +255,47 @@ function bindBatchEvents() {
         showToast(`Recalculated & synchronized Porter split for ${lotId}!`, 'success');
         await loadBatches();
       } catch (err) {
-        showToast('Sync error: ' + err.message, 'error');
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Sync error: ' + msg, 'error');
       } finally {
         syncBtn.disabled = false;
       }
     }
 
     if (editBtn) {
-      const id = parseInt(editBtn.dataset.id);
-      const batch = currentBatches.find(b => b.id === id);
+      const id = normalizeId(editBtn.dataset.id);
+      const batch = currentBatches.find(b => idsEqual(b.id, id));
       if (batch) openBatchModal(batch);
     }
 
     if (deleteBtn) {
-      const id = parseInt(deleteBtn.dataset.id);
-      showConfirm({
-        title: 'Delete Delivery Batch',
-        message: 'Are you sure you want to delete this batch?',
-        confirmText: 'Delete',
-        danger: true,
-        onConfirm: async () => {
-          await remove('porterBatches', id);
-          showToast('Batch deleted');
-          await loadBatches();
+      const id = normalizeId(deleteBtn.dataset.id);
+      const batch = currentBatches.find(b => idsEqual(b.id, id));
+      const confirmed = await showConfirm(
+        'Delete Delivery Batch',
+        `Are you sure you want to delete batch ${batch?.lotId || `#${id}`}? Linked orders will be unbatched.`
+      );
+      if (confirmed) {
+        const res = await remove('porterBatches', id);
+        showToast('Batch deleted');
+        await loadBatches();
+        if (res?.trashRecordId) {
+          showUndoToast(`Deleted batch ${batch?.lotId || id}`, async () => {
+            await restoreFromTrash(res.trashRecordId);
+            showToast('Delivery batch restored!', 'success');
+            await loadBatches();
+          });
         }
-      });
+      }
     }
   });
 }
 
 export function openBatchModal(batch = null) {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const isEdit = !!batch;
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
@@ -281,19 +312,19 @@ export function openBatchModal(batch = null) {
       <form id="batch-form" class="form-grid">
         <div class="form-group">
           <label class="form-label">LOT ID * (e.g. LOT-08)</label>
-          <input class="form-input" type="text" name="lotId" value="${batch?.lotId || 'LOT-' + String(currentBatches.length + 1).padStart(2, '0')}" required />
+          <input class="form-input" type="text" name="lotId" value="${escapeHtml(batch?.lotId || 'LOT-' + String(currentBatches.length + 1).padStart(2, '0'))}" required />
         </div>
         <div class="form-group">
           <label class="form-label">Delivery Date</label>
-          <input class="form-input" type="date" name="date" value="${formatDateForInput(batch?.date) || new Date().toISOString().split('T')[0]}" required />
+          <input class="form-input" type="date" name="date" value="${escapeHtml(formatDateForInput(batch?.date) || getLocalDateString())}" required />
         </div>
         <div class="form-group">
           <label class="form-label">Wholesaler</label>
-          <input class="form-input" type="text" name="wholesaler" value="${batch?.wholesaler || 'Rajindra Electronics'}" />
+          <input class="form-input" type="text" name="wholesaler" value="${escapeHtml(batch?.wholesaler || 'Rajindra Electronics')}" />
         </div>
         <div class="form-group">
           <label class="form-label">Total Porter Charge (₹) *</label>
-          <input class="form-input" type="number" step="0.01" name="totalPorterCharge" id="modal-total-porter" value="${batch?.totalPorterCharge || 0}" required />
+          <input class="form-input" type="number" step="0.01" name="totalPorterCharge" id="modal-total-porter" value="${escapeHtml(batch?.totalPorterCharge || 0)}" required />
         </div>
         <div class="form-group">
           <label class="form-label">Allocation Mode</label>
@@ -312,7 +343,7 @@ export function openBatchModal(batch = null) {
         </div>
         <div class="form-group full-width">
           <label class="form-label">Batch Notes</label>
-          <textarea class="form-textarea" name="notes" placeholder="Notes about this delivery lot...">${batch?.notes || ''}</textarea>
+          <textarea class="form-textarea" name="notes" placeholder="Notes about this delivery lot...">${escapeHtml(batch?.notes || '')}</textarea>
         </div>
       </form>
     </div>
@@ -332,8 +363,9 @@ export function openBatchModal(batch = null) {
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 
   document.getElementById('modal-save').onclick = async () => {
-    const form = document.getElementById('batch-form');
+    const form = /** @type {HTMLFormElement | null} */ (document.getElementById('batch-form'));
     const formData = new FormData(form);
+    /** @type {Record<string, any>} */
     const data = Object.fromEntries(formData);
 
     if (!data.lotId) {
@@ -341,11 +373,12 @@ export function openBatchModal(batch = null) {
       return;
     }
 
-    data.totalPorterCharge = parseFloat(data.totalPorterCharge) || 0;
+    data.totalPorterCharge = parseFloat(String(data.totalPorterCharge)) || 0;
 
     try {
       if (isEdit) {
         data.id = batch.id;
+        if (batch.displayId !== undefined) data.displayId = batch.displayId;
         data.ordersCount = batch.ordersCount || 0;
         data.totalWholesaleCost = batch.totalWholesaleCost || 0;
         data.deliveryCostPerOrder = batch.deliveryCostPerOrder || 0;
@@ -364,7 +397,8 @@ export function openBatchModal(batch = null) {
       overlay.classList.add('hidden');
       await loadBatches();
     } catch (err) {
-      showToast('Error saving batch: ' + err.message, 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Error saving batch: ' + msg, 'error');
     }
   };
 }

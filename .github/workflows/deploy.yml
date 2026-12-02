@@ -1,7 +1,9 @@
-name: Deploy to GitHub Pages
+name: CI Quality Gates & Deploy to GitHub Pages
 
 on:
   push:
+    branches: ["main"]
+  pull_request:
     branches: ["main"]
   workflow_dispatch:
 
@@ -10,15 +12,14 @@ permissions:
   pages: write
   id-token: write
 
+# Queue deployments safely in order instead of cancelling an in-flight publish mid-rollout
 concurrency:
-  group: "pages"
+  group: "pages-deploy"
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  quality-and-security:
+    name: Lint, Typecheck, Tests & Security Audit
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -33,17 +34,56 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build project
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run TypeScript JSDoc typechecks
+        run: npm run typecheck
+
+      - name: Run full Vitest regression suite
+        run: npm test
+
+      - name: Run dependency security audit (production dependencies)
+        run: npm run audit:ci
+
+  build-and-verify:
+    name: Build & Verify PWA Bundle
+    needs: quality-and-security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production bundle
         run: npm run build
 
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
+      - name: Verify dist artifacts, entry bundle budget & SW precache
+        run: npm run verify:build
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: './dist'
 
-      - name: Deploy to GitHub Pages
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [quality-and-security, build-and-verify]
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      # Safe rollback: re-run any previous passing workflow run in GitHub Actions or `git revert <sha>` on main
+      - name: Deploy verified artifact to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

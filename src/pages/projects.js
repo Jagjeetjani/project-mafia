@@ -3,18 +3,20 @@
  * With Auto-sync wholesale material pricing, manual misc expenses, WhatsApp notifications, and box slips
  */
 import {
-  getProjectOrders, add, update, remove, getProjectStats, getAll,
-  linkProjectToMaterial, getProjectTemplates, saveProjectTemplate,
+  getProjectOrders, add, update, remove, getProjectStats, getAll, count,
+  getProjectTemplates, saveProjectTemplate,
   searchCatalog, autoCreateLinkedMaterialOrder, restoreFromTrash,
   syncProjectTask
 } from '../db.js';
-import { seedProjectOrders } from '../seedData.js';
 import {
   formatCurrency, formatDate, normalizeStatus, getStatusLabel,
-  showToast, showConfirm, debounce, formatDateForInput,
-  sanitizePhoneForWhatsApp, getPaymentAging, showUndoToast
+  showToast, showConfirm, showPrompt, debounce, formatDateForInput,
+  sanitizePhoneForWhatsApp, getPaymentAging, showUndoToast,
+  escapeHtml, sanitizeUrl, normalizeId, idsEqual, getDisplayId, triggerSafePrint,
+  isAlreadyBound, createModalAbortSignal, closeModalOverlay, getLocalDateString, findCatalogMatch,
+  renderWindowedPagination
 } from '../utils.js';
-import { openLotPdfModal } from './materials.js';
+import { isAdmin } from '../auth.js';
 import { navigate } from '../main.js';
 
 let currentOrders = [];
@@ -92,6 +94,7 @@ export function renderProjectOrders() {
 }
 
 export async function initProjectOrders() {
+  if (!isAdmin()) return;
   await loadProjectOrders();
   renderProjectStats();
   bindProjectEvents();
@@ -222,15 +225,15 @@ function renderProjectTable() {
     const misc = parseFloat(order.miscExpenses) || 0;
 
     return `
-      <tr data-id="${order.id}">
-        <td class="cell-name">${order.name || '—'}</td>
+      <tr data-id="${escapeHtml(order.id)}">
+        <td class="cell-name">${escapeHtml(order.name || '—')}</td>
         <td>
-          <div style="font-weight:600;">${order.projectName || '—'}</div>
+          <div style="font-weight:600;">${escapeHtml(order.projectName || '—')}</div>
           <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:3px;">
             ${order.batchId ? `
-              <span class="badge lot-badge view-lot-packet" data-lot="${order.batchId}" style="cursor:pointer;" title="Click to View / Print ${order.batchId} Multi-Page Packet">
+              <span class="badge lot-badge view-lot-packet" data-lot="${escapeHtml(order.batchId)}" style="cursor:pointer;" title="Click to View / Print ${escapeHtml(order.batchId)} Multi-Page Packet">
                 <span class="material-icons-round" style="font-size:11px;">local_shipping</span>
-                <span>${order.batchId} • List ${order.lotListNumber || 1}</span>
+                <span>${escapeHtml(order.batchId)} • List ${escapeHtml(order.lotListNumber || 1)}</span>
               </span>
             ` : `
               <span class="badge lot-badge-pending" title="Awaiting Wholesaler Lot Batching">
@@ -239,59 +242,59 @@ function renderProjectTable() {
               </span>
             `}
             ${order.materialOrderId ? `
-              <span class="jump-to-material" data-material-id="${order.materialOrderId}" style="font-size:0.68rem; color:var(--accent-primary-light); cursor:pointer; text-decoration:underline;" title="Click to jump to Material Procurement Order #${order.materialOrderId}">
-                (Mat #${order.materialOrderId})
+              <span class="jump-to-material" data-material-id="${escapeHtml(order.materialOrderId)}" style="font-size:0.68rem; color:var(--accent-primary-light); cursor:pointer; text-decoration:underline;" title="Click to jump to Material Procurement Order #${escapeHtml(order.materialOrderId)}">
+                (Mat #${escapeHtml(order.materialOrderId)})
               </span>
             ` : ''}
             ${order.assignedWorkerName ? `
-              <span class="badge" style="font-size:0.68rem; background:rgba(139,92,246,0.12); color:var(--accent-purple); border:1px solid rgba(139,92,246,0.25);" title="Assigned to ${order.assignedWorkerName}">
+              <span class="badge" style="font-size:0.68rem; background:rgba(139,92,246,0.12); color:var(--accent-purple); border:1px solid rgba(139,92,246,0.25);" title="Assigned to ${escapeHtml(order.assignedWorkerName)}">
                 <span class="material-icons-round" style="font-size:11px;">engineering</span>
-                <span>${order.assignedWorkerName}</span>
+                <span>${escapeHtml(order.assignedWorkerName)}</span>
               </span>
             ` : ''}
           </div>
         </td>
-        <td class="cell-money">${formatCurrency(order.payment)}</td>
-        <td class="cell-money positive">${formatCurrency(order.received)}</td>
+        <td class="cell-money">${escapeHtml(formatCurrency(order.payment))}</td>
+        <td class="cell-money positive">${escapeHtml(formatCurrency(order.received))}</td>
         <td class="cell-money ${pending > 0 ? 'negative' : ''}">
-          <div>${formatCurrency(order.pending)}</div>
+          <div>${escapeHtml(formatCurrency(order.pending))}</div>
           ${(() => {
             const aging = getPaymentAging(order);
             if (!aging) return '';
             return `
               <div style="margin-top:2px;">
-                <span style="font-size:0.65rem; padding:1px 5px; border-radius:4px; font-weight:700; background:${aging.level === 'critical' ? 'rgba(239,68,68,0.15)' : 'rgba(245,158,11,0.15)'}; color:${aging.level === 'critical' ? 'var(--text-danger)' : 'var(--text-warning)'};" title="${aging.days} days elapsed since order placed without full payment">
-                  ${aging.label}
+                <span style="font-size:0.65rem; padding:1px 5px; border-radius:4px; font-weight:700; background:${aging.level === 'critical' ? 'rgba(239,68,68,0.15)' : 'rgba(245,158,11,0.15)'}; color:${aging.level === 'critical' ? 'var(--text-danger)' : 'var(--text-warning)'};" title="${escapeHtml(aging.days)} days elapsed since order placed without full payment">
+                  ${escapeHtml(aging.label)}
                 </span>
               </div>
             `;
           })()}
         </td>
-        <td class="cell-secondary">${formatDate(order.orderDate)}</td>
-        <td class="cell-secondary">${formatDate(order.dueDate)}</td>
-        <td class="cell-money">${formatCurrency(order.materialCost)}</td>
-        <td class="cell-money" style="color:var(--text-tertiary)">${formatCurrency(misc)}</td>
-        <td class="cell-money ${profit >= 0 ? 'positive' : 'negative'}"><strong>${formatCurrency(order.profit)}</strong></td>
-        <td><span class="status-badge ${status}">${getStatusLabel(status)}</span></td>
+        <td class="cell-secondary">${escapeHtml(formatDate(order.orderDate))}</td>
+        <td class="cell-secondary">${escapeHtml(formatDate(order.dueDate))}</td>
+        <td class="cell-money">${escapeHtml(formatCurrency(order.materialCost))}</td>
+        <td class="cell-money" style="color:var(--text-tertiary)">${escapeHtml(formatCurrency(misc))}</td>
+        <td class="cell-money ${profit >= 0 ? 'positive' : 'negative'}"><strong>${escapeHtml(formatCurrency(order.profit))}</strong></td>
+        <td><span class="status-badge ${escapeHtml(status)}">${escapeHtml(getStatusLabel(status))}</span></td>
         <td>
           <div class="row-actions">
             ${order.batchId ? `
-              <button title="Print Multi-Page Packet (${order.batchId})" class="btn-print-lot view-lot-packet" data-lot="${order.batchId}" style="color:var(--accent-purple)">
+              <button title="Print Multi-Page Packet (${escapeHtml(order.batchId)})" class="btn-print-lot view-lot-packet" data-lot="${escapeHtml(order.batchId)}" style="color:var(--accent-purple)">
                 <span class="material-icons-round">print</span>
               </button>
             ` : ''}
             ${order.phone ? `
-              <button title="WhatsApp Client Reminder" class="btn-whatsapp whatsapp-project" data-id="${order.id}">
+              <button title="WhatsApp Client Reminder" class="btn-whatsapp whatsapp-project" data-id="${escapeHtml(order.id)}">
                 <span class="material-icons-round">chat</span>
               </button>
             ` : ''}
-            <button title="Print Hardware Box Slip" class="btn-box-slip print-slip-project" data-id="${order.id}">
+            <button title="Print Hardware Box Slip" class="btn-box-slip print-slip-project" data-id="${escapeHtml(order.id)}">
               <span class="material-icons-round">receipt</span>
             </button>
-            <button title="Edit" class="edit-project" data-id="${order.id}">
+            <button title="Edit" class="edit-project" data-id="${escapeHtml(order.id)}">
               <span class="material-icons-round">edit</span>
             </button>
-            <button title="Delete" class="delete delete-project" data-id="${order.id}">
+            <button title="Delete" class="delete delete-project" data-id="${escapeHtml(order.id)}">
               <span class="material-icons-round">delete</span>
             </button>
           </div>
@@ -304,42 +307,22 @@ function renderProjectTable() {
 }
 
 function renderPagination() {
-  const container = document.getElementById('project-pagination');
-  if (!container) return;
-
-  const totalPages = Math.ceil(currentOrders.length / pageSize);
-  const start = (currentPage - 1) * pageSize + 1;
-  const end = Math.min(currentPage * pageSize, currentOrders.length);
-
-  container.innerHTML = `
-    <div class="pagination-info">
-      Showing ${currentOrders.length > 0 ? start : 0}–${end} of ${currentOrders.length} orders
-    </div>
-    <div class="pagination-controls">
-      <button ${currentPage <= 1 ? 'disabled' : ''} data-page="${currentPage - 1}">
-        <span class="material-icons-round">chevron_left</span>
-      </button>
-      ${Array.from({ length: totalPages }, (_, i) => i + 1).map(p => `
-        <button class="${p === currentPage ? 'active' : ''}" data-page="${p}">${p}</button>
-      `).join('')}
-      <button ${currentPage >= totalPages ? 'disabled' : ''} data-page="${currentPage + 1}">
-        <span class="material-icons-round">chevron_right</span>
-      </button>
-    </div>
-  `;
-
-  container.querySelectorAll('.pagination-controls button').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const page = parseInt(btn.dataset.page);
-      if (page && page >= 1 && page <= totalPages) {
-        currentPage = page;
-        renderProjectTable();
-      }
-    });
+  renderWindowedPagination(document.getElementById('project-pagination'), {
+    currentPage,
+    totalItems: currentOrders.length,
+    pageSize,
+    itemLabel: 'orders',
+    onPageChange: (page) => {
+      currentPage = page;
+      renderProjectTable();
+    }
   });
 }
 
 function bindProjectEvents() {
+  const tbody = document.getElementById('project-tbody');
+  if (isAlreadyBound(tbody)) return;
+
   // Search
   const searchInput = document.getElementById('project-search');
   if (searchInput) {
@@ -386,6 +369,7 @@ function bindProjectEvents() {
     if (lotBtn) {
       const lotId = lotBtn.dataset.lot;
       if (lotId) {
+        const { openLotPdfModal } = await import('./materials.js');
         openLotPdfModal(lotId);
         return;
       }
@@ -394,11 +378,12 @@ function bindProjectEvents() {
     // 1-Click jump to linked Material Procurement Order
     const jumpMat = e.target.closest('.jump-to-material');
     if (jumpMat) {
-      const matId = parseInt(jumpMat.dataset.materialId, 10);
-      if (matId) {
+      const matId = normalizeId(jumpMat.dataset.materialId);
+      if (matId !== null && matId !== '') {
         await navigate('materials');
         setTimeout(() => {
-          const row = document.querySelector(`tr[data-id="${matId}"]`);
+          const row = Array.from(document.querySelectorAll('tr[data-id]'))
+            .find(r => idsEqual(r.dataset.id, matId));
           if (row) {
             row.scrollIntoView({ behavior: 'smooth', block: 'center' });
             row.style.background = 'rgba(99,102,241,0.25)';
@@ -415,27 +400,28 @@ function bindProjectEvents() {
     const slipBtn = e.target.closest('.print-slip-project');
 
     if (editBtn) {
-      const id = parseInt(editBtn.dataset.id);
-      const order = currentOrders.find(o => o.id === id);
+      const id = normalizeId(editBtn.dataset.id);
+      const order = currentOrders.find(o => idsEqual(o.id, id));
       if (order) openProjectModal(order);
     }
 
     if (whatsappBtn) {
-      const id = parseInt(whatsappBtn.dataset.id);
-      const order = currentOrders.find(o => o.id === id);
+      const id = normalizeId(whatsappBtn.dataset.id);
+      const order = currentOrders.find(o => idsEqual(o.id, id));
       if (order) openWhatsAppDialog(order);
     }
 
     if (slipBtn) {
-      const id = parseInt(slipBtn.dataset.id);
-      const order = currentOrders.find(o => o.id === id);
+      const id = normalizeId(slipBtn.dataset.id);
+      const order = currentOrders.find(o => idsEqual(o.id, id));
       if (order) openHardwareBoxSlip(order);
     }
 
     if (deleteBtn) {
-      const id = parseInt(deleteBtn.dataset.id);
-      const order = currentOrders.find(o => o.id === id);
-      const confirmed = await showConfirm('Delete Order', `Are you sure you want to delete project order #${id} (${order?.name || ''})?`);
+      const id = normalizeId(deleteBtn.dataset.id);
+      const order = currentOrders.find(o => idsEqual(o.id, id));
+      const dispId = order ? getDisplayId(order) : id;
+      const confirmed = await showConfirm('Delete Order', `Are you sure you want to delete project order #${dispId} (${order?.name || ''})?`);
       if (confirmed) {
         const res = await remove('projectOrders', id);
         await loadProjectOrders();
@@ -443,10 +429,10 @@ function bindProjectEvents() {
         updateBadges();
 
         // 1-Click Undo Toast
-        showUndoToast(`Deleted project order #${id} (${order?.name || ''})`, async () => {
+        showUndoToast(`Deleted project order #${dispId} (${order?.name || ''})`, async () => {
           if (res?.trashRecordId) {
             await restoreFromTrash(res.trashRecordId);
-            showToast(`Restored order #${id} (${order?.name || ''})!`, 'success');
+            showToast(`Restored order #${dispId} (${order?.name || ''})!`, 'success');
             await loadProjectOrders();
             renderProjectStats();
             updateBadges();
@@ -474,60 +460,35 @@ function openWhatsAppDialog(order) {
 
   container.innerHTML = `
     <div class="modal-header">
-      <h2><span class="material-icons-round" style="color:#25D366; vertical-align:middle;">chat</span> WhatsApp Message — ${order.name}</h2>
+      <h2><span class="material-icons-round" style="color:#25D366; vertical-align:middle;">chat</span> WhatsApp Message — ${escapeHtml(order.name)}</h2>
       <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
     </div>
     <div class="modal-body">
-      <p style="color:var(--text-secondary); margin-bottom:16px;">Send instant WhatsApp update to <strong>+${cleanPhone}</strong>:</p>
+      <p style="color:var(--text-secondary); margin-bottom:16px;">${cleanPhone ? `Send instant WhatsApp update to <strong>+${escapeHtml(cleanPhone)}</strong>:` : '<span style="color:var(--text-warning); font-weight:600;">No valid phone number on file — please add a 10-digit phone number first.</span>'}</p>
       
       <div style="display:flex; flex-direction:column; gap:12px;">
         <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
           <strong style="color:var(--accent-green); display:block; margin-bottom:6px;">Option 1: Project Ready for Pickup</strong>
-          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${msgReady}"</p>
-          <a href="https://wa.me/${cleanPhone}?text=${encodeURIComponent(msgReady)}" target="_blank" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
+          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReady)}"</p>
+          ${cleanPhone ? `<a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReady)}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
             <span class="material-icons-round">send</span> Send Ready Update
-          </a>
+          </a>` : '<button type="button" class="btn-secondary" disabled style="opacity:0.5; cursor:not-allowed;">Phone Number Missing</button>'}
         </div>
 
         <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
           <strong style="color:var(--accent-orange); display:block; margin-bottom:6px;">Option 2: Pending Payment Reminder</strong>
-          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${msgReminder}"</p>
-          <a href="https://wa.me/${cleanPhone}?text=${encodeURIComponent(msgReminder)}" target="_blank" class="btn-secondary" style="display:inline-flex;">
+          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgReminder)}"</p>
+          ${cleanPhone ? `<a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgReminder)}" target="_blank" rel="noopener noreferrer" class="btn-secondary" style="display:inline-flex;">
             <span class="material-icons-round">send</span> Send Payment Reminder
-          </a>
+          </a>` : '<button type="button" class="btn-secondary" disabled style="opacity:0.5; cursor:not-allowed;">Phone Number Missing</button>'}
         </div>
 
         <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
           <strong style="color:var(--accent-blue); display:block; margin-bottom:6px;">Option 3: Component Sourcing Update</strong>
-          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${msgWaiting}"</p>
-          <a href="https://wa.me/${cleanPhone}?text=${encodeURIComponent(msgWaiting)}" target="_blank" class="btn-secondary" style="display:inline-flex;">
+          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${escapeHtml(msgWaiting)}"</p>
+          ${cleanPhone ? `<a href="https://wa.me/${encodeURIComponent(cleanPhone)}?text=${encodeURIComponent(msgWaiting)}" target="_blank" rel="noopener noreferrer" class="btn-secondary" style="display:inline-flex;">
             <span class="material-icons-round">send</span> Send Sourcing Update
-          </a>
-        </div>
-      </div>
-    </div>
-        <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
-          <strong style="color:var(--accent-green); display:block; margin-bottom:6px;">Option 1: Project Ready for Pickup</strong>
-          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${msgReady}"</p>
-          <a href="https://wa.me/91${cleanPhone}?text=${encodeURIComponent(msgReady)}" target="_blank" class="btn-primary" style="background:#25D366; border:none; color:white; display:inline-flex;">
-            <span class="material-icons-round">send</span> Send Ready Update
-          </a>
-        </div>
-
-        <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
-          <strong style="color:var(--accent-orange); display:block; margin-bottom:6px;">Option 2: Pending Payment Reminder</strong>
-          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${msgReminder}"</p>
-          <a href="https://wa.me/91${cleanPhone}?text=${encodeURIComponent(msgReminder)}" target="_blank" class="btn-secondary" style="display:inline-flex;">
-            <span class="material-icons-round">send</span> Send Payment Reminder
-          </a>
-        </div>
-
-        <div style="background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
-          <strong style="color:var(--accent-blue); display:block; margin-bottom:6px;">Option 3: Component Sourcing Update</strong>
-          <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:10px;">"${msgWaiting}"</p>
-          <a href="https://wa.me/91${cleanPhone}?text=${encodeURIComponent(msgWaiting)}" target="_blank" class="btn-secondary" style="display:inline-flex;">
-            <span class="material-icons-round">send</span> Send Sourcing Update
-          </a>
+          </a>` : '<button type="button" class="btn-secondary" disabled style="opacity:0.5; cursor:not-allowed;">Phone Number Missing</button>'}
         </div>
       </div>
     </div>
@@ -553,7 +514,7 @@ function openHardwareBoxSlip(order) {
   const pending = parseFloat(order.pending) || 0;
 
   container.innerHTML = `
-    <div class="modal-header">
+    <div class="modal-header no-print">
       <h2>Project Box / Hardware Slip</h2>
       <button class="modal-close" id="modal-close"><span class="material-icons-round">close</span></button>
     </div>
@@ -565,31 +526,31 @@ function openHardwareBoxSlip(order) {
             <div style="font-size:0.75rem; color:#555;">Ready-Made Projects & Tech Solutions</div>
           </div>
           <div style="text-align:right;">
-            <span style="display:inline-block; border:1px solid #000; padding:3px 8px; font-weight:700; font-size:0.8rem;">ORDER #${order.id}</span>
+            <span style="display:inline-block; border:1px solid #000; padding:3px 8px; font-weight:700; font-size:0.8rem;">ORDER #${escapeHtml(order.id)}</span>
           </div>
         </div>
 
         <div style="margin-bottom:12px;">
           <div style="font-size:0.75rem; color:#666; text-transform:uppercase;">Project Title:</div>
-          <div style="font-size:1.15rem; font-weight:800; color:#000;">${order.projectName}</div>
+          <div style="font-size:1.15rem; font-weight:800; color:#000;">${escapeHtml(order.projectName)}</div>
         </div>
 
         <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px; margin-bottom:14px; font-size:0.85rem;">
           <div>
             <div style="color:#666; font-size:0.75rem;">CLIENT:</div>
-            <strong style="color:#000;">${order.name}</strong>
+            <strong style="color:#000;">${escapeHtml(order.name)}</strong>
           </div>
           <div>
             <div style="color:#666; font-size:0.75rem;">PHONE:</div>
-            <strong style="color:#000;">${order.phone || '—'}</strong>
+            <strong style="color:#000;">${escapeHtml(order.phone || '—')}</strong>
           </div>
           <div>
             <div style="color:#666; font-size:0.75rem;">DUE DATE:</div>
-            <strong style="color:#000;">${formatDate(order.dueDate)}</strong>
+            <strong style="color:#000;">${escapeHtml(formatDate(order.dueDate))}</strong>
           </div>
           <div>
             <div style="color:#666; font-size:0.75rem;">STATUS:</div>
-            <strong style="color:#000; text-transform:uppercase;">${order.status}</strong>
+            <strong style="color:#000; text-transform:uppercase;">${escapeHtml(order.status)}</strong>
           </div>
         </div>
 
@@ -613,7 +574,7 @@ function openHardwareBoxSlip(order) {
         </div>
       </div>
     </div>
-    <div class="modal-footer">
+    <div class="modal-footer no-print">
       <button class="btn-secondary" id="modal-cancel">Close</button>
       <button class="btn-primary" id="btn-print-box-slip">
         <span class="material-icons-round">print</span> Print Slip
@@ -627,7 +588,7 @@ function openHardwareBoxSlip(order) {
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 
   document.getElementById('btn-print-box-slip').onclick = () => {
-    window.print();
+    triggerSafePrint('modal');
   };
 }
 
@@ -635,14 +596,17 @@ function openHardwareBoxSlip(order) {
  * Open Project Order Modal with Auto-Link Material Cost from Material Orders
  */
 export async function openProjectModal(order = null) {
+  if (!isAdmin()) {
+    showToast('Unauthorized: Admin access required', 'error');
+    return;
+  }
   const isEdit = !!order;
   const overlay = document.getElementById('modal-overlay');
   const container = document.getElementById('modal-container');
   if (!overlay || !container) return;
 
-  // Fetch material orders, project recipes, and team members for delegation
-  const [materialOrders, recipes, teamMembers] = await Promise.all([
-    getAll('materialOrders'),
+  // Fetch project recipes and team members for delegation
+  const [recipes, teamMembers] = await Promise.all([
     getProjectTemplates(),
     getAll('teamMembers')
   ]);
@@ -682,8 +646,8 @@ export async function openProjectModal(order = null) {
           <select class="form-select" id="recipe-select">
             <option value="">— Select a Pre-Built Project Recipe (or create custom below) —</option>
             ${recipes.map(r => `
-              <option value="${r.id}" data-name="${r.name}" data-payment="${r.defaultPayment || ''}">
-                ${r.name} (${r.category || 'General'})
+              <option value="${escapeHtml(r.id)}" data-name="${escapeHtml(r.name)}" data-payment="${escapeHtml(r.defaultPayment || '')}">
+                ${escapeHtml(r.name)} (${escapeHtml(r.category || 'General')})
               </option>
             `).join('')}
           </select>
@@ -694,11 +658,11 @@ export async function openProjectModal(order = null) {
 
         <div class="form-group">
           <label class="form-label">Customer Name *</label>
-          <input class="form-input" type="text" name="name" id="project-customer-name" value="${order?.name || ''}" required placeholder="Enter customer name" />
+          <input class="form-input" type="text" name="name" id="project-customer-name" value="${escapeHtml(order?.name || '')}" required placeholder="Enter customer name" />
         </div>
         <div class="form-group">
           <label class="form-label">Project Name *</label>
-          <input class="form-input" type="text" name="projectName" id="input-project-name" value="${order?.projectName || ''}" required placeholder="e.g. Smart Dustbin" />
+          <input class="form-input" type="text" name="projectName" id="input-project-name" value="${escapeHtml(order?.projectName || '')}" required placeholder="e.g. Smart Dustbin" />
         </div>
 
         <!-- COMPONENTS NEEDED / BILL OF MATERIALS (BOM) EDITOR -->
@@ -741,7 +705,7 @@ export async function openProjectModal(order = null) {
         </div>
         <div class="form-group">
           <label class="form-label">Order Date</label>
-          <input class="form-input" type="date" name="orderDate" value="${formatDateForInput(order?.orderDate) || new Date().toISOString().split('T')[0]}" />
+          <input class="form-input" type="date" name="orderDate" value="${formatDateForInput(order?.orderDate) || getLocalDateString()}" />
         </div>
         <div class="form-group">
           <label class="form-label">Due Date</label>
@@ -766,7 +730,7 @@ export async function openProjectModal(order = null) {
 
         <div class="form-group">
           <label class="form-label">Phone Number</label>
-          <input class="form-input" type="text" name="phone" id="project-phone" value="${order?.phone || ''}" placeholder="10-digit mobile number" />
+          <input class="form-input" type="text" name="phone" id="project-phone" value="${escapeHtml(order?.phone || '')}" placeholder="10-digit mobile number" />
         </div>
 
         <div class="form-group">
@@ -793,8 +757,8 @@ export async function openProjectModal(order = null) {
               <select class="form-select" name="assignedWorkerId">
                 <option value="">— Unassigned (Admin or TBD) —</option>
                 ${teamMembers.map(m => `
-                  <option value="${m.id}" ${order?.assignedWorkerId === m.id ? 'selected' : ''}>
-                    ${m.name} (${m.specialty || m.role})
+                  <option value="${escapeHtml(m.id)}" ${idsEqual(order?.assignedWorkerId, m.id) ? 'selected' : ''}>
+                    ${escapeHtml(m.name)} (${escapeHtml(m.specialty || m.role)})
                   </option>
                 `).join('')}
               </select>
@@ -812,7 +776,7 @@ export async function openProjectModal(order = null) {
 
             <div>
               <label class="form-label">Worker Internal Deadline</label>
-              <input class="form-input" type="date" name="workerDeadline" value="${formatDateForInput(order?.workerDeadline || order?.dueDate)}" />
+              <input class="form-input" type="date" name="workerDeadline" value="${escapeHtml(formatDateForInput(order?.workerDeadline || order?.dueDate))}" />
             </div>
 
             <div>
@@ -827,12 +791,12 @@ export async function openProjectModal(order = null) {
 
           <div style="margin-top:12px;">
             <label class="form-label">Reference Schematics / Files Link (Drive, GitHub, PDF)</label>
-            <input class="form-input" type="url" name="workerReferenceLinks" value="${order?.workerReferenceLinks || ''}" placeholder="https://drive.google.com/... or https://github.com/..." />
+            <input class="form-input" type="url" name="workerReferenceLinks" value="${escapeHtml(order?.workerReferenceLinks || '')}" placeholder="https://drive.google.com/... or https://github.com/..." />
           </div>
 
           <div style="margin-top:12px;">
             <label class="form-label">Worker Technical Instructions & Brief (Zero Financials)</label>
-            <textarea class="form-input" name="workerBrief" rows="2" placeholder="Specific technical instructions for the worker (e.g. Pinout configuration, sensor calibration, enclosure requirements)...">${order?.workerBrief || ''}</textarea>
+            <textarea class="form-input" name="workerBrief" rows="2" placeholder="Specific technical instructions for the worker (e.g. Pinout configuration, sensor calibration, enclosure requirements)...">${escapeHtml(order?.workerBrief || '')}</textarea>
           </div>
         </div>
 
@@ -906,10 +870,10 @@ export async function openProjectModal(order = null) {
 
     bomListContainer.innerHTML = bomItems.map((item, idx) => `
       <div class="bom-item-row">
-        <span class="bom-item-name" title="${item.name}">${item.name}</span>
+        <span class="bom-item-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
         <div class="bom-item-controls">
           <button type="button" class="bom-qty-btn" data-action="dec" data-index="${idx}">−</button>
-          <span class="bom-qty-val">${item.qty || 1}</span>
+          <span class="bom-qty-val">${escapeHtml(item.qty || 1)}</span>
           <button type="button" class="bom-qty-btn" data-action="inc" data-index="${idx}">+</button>
           <button type="button" class="bom-remove-btn" data-action="del" data-index="${idx}" title="Remove item">
             <span class="material-icons-round" style="font-size:16px;">close</span>
@@ -923,7 +887,7 @@ export async function openProjectModal(order = null) {
       searchCatalog('').then(catalog => {
         let estCost = 0;
         bomItems.forEach(item => {
-          const matched = catalog.find(c => c.name.toLowerCase() === item.name.toLowerCase());
+          const matched = findCatalogMatch(item.name, catalog);
           if (matched && matched.wholesale_unit_cost) {
             estCost += (matched.wholesale_unit_cost * (item.qty || 1));
           }
@@ -995,10 +959,10 @@ export async function openProjectModal(order = null) {
     }
 
     bomDropdown.innerHTML = matches.map(m => `
-      <div class="bom-catalog-item" data-name="${m.name}" data-cost="${m.wholesale_unit_cost || 0}">
+      <div class="bom-catalog-item" data-name="${escapeHtml(m.name)}" data-cost="${escapeHtml(m.wholesale_unit_cost || 0)}">
         <div>
-          <strong style="color:var(--text-primary); display:block;">${m.name}</strong>
-          <span style="font-size:0.75rem; color:var(--text-tertiary);">${m.category}</span>
+          <strong style="color:var(--text-primary); display:block;">${escapeHtml(m.name)}</strong>
+          <span style="font-size:0.75rem; color:var(--text-tertiary);">${escapeHtml(m.category)}</span>
         </div>
         <div style="font-size:0.8rem; font-weight:600; color:var(--accent-purple);">
           ₹${(m.wholesale_unit_cost || 0).toFixed(2)}
@@ -1044,7 +1008,12 @@ export async function openProjectModal(order = null) {
 
   // Save current BOM as custom Project Recipe
   document.getElementById('btn-save-as-recipe')?.addEventListener('click', async () => {
-    const title = projectNameInput.value.trim() || prompt('Enter a name for this Project Recipe:');
+    const title = projectNameInput.value.trim() || await showPrompt({
+      title: 'Save Project Recipe',
+      label: 'Recipe Name',
+      placeholder: 'e.g. Smart Irrigation System',
+      confirmText: 'Save Recipe'
+    });
     if (!title) return;
     if (bomItems.length === 0) {
       showToast('Please add at least one component before saving as recipe', 'error');
@@ -1070,12 +1039,13 @@ export async function openProjectModal(order = null) {
     recipeSelect.appendChild(opt);
   });
 
-  // Close dropdown on click outside
+  // Close dropdown on click outside (scoped with AbortSignal so it never leaks across modal opens)
+  const modalSignal = createModalAbortSignal();
   document.addEventListener('click', (e) => {
     if (!e.target.closest('.bom-add-box')) {
       bomDropdown.classList.add('hidden');
     }
-  });
+  }, { signal: modalSignal });
 
   // Initial render of BOM items
   renderBomList();
@@ -1111,9 +1081,9 @@ export async function openProjectModal(order = null) {
   updateLiveCalc();
 
   // Close handlers
-  document.getElementById('modal-close').onclick = () => overlay.classList.add('hidden');
-  document.getElementById('modal-cancel').onclick = () => overlay.classList.add('hidden');
-  overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
+  document.getElementById('modal-close').onclick = () => closeModalOverlay();
+  document.getElementById('modal-cancel').onclick = () => closeModalOverlay();
+  overlay.onclick = (e) => { if (e.target === overlay) closeModalOverlay(); };
 
   // Save handler
   document.getElementById('modal-save').onclick = async () => {
@@ -1123,6 +1093,15 @@ export async function openProjectModal(order = null) {
     if (!data.name || !data.projectName) {
       showToast('Please fill in required fields', 'error');
       return;
+    }
+
+    if (data.workerReferenceLinks && data.workerReferenceLinks.trim()) {
+      const safeRef = sanitizeUrl(data.workerReferenceLinks);
+      if (!safeRef) {
+        showToast('Reference link must be a valid http:// or https:// URL', 'error');
+        return;
+      }
+      data.workerReferenceLinks = safeRef;
     }
 
     const payment = parseFloat(data.payment) || 0;
@@ -1142,9 +1121,10 @@ export async function openProjectModal(order = null) {
       data.materialItem = bomItems.map(c => `• ${c.name} (${c.qty || 1})`).join('\n');
     }
 
-    const workerId = data.assignedWorkerId ? parseInt(data.assignedWorkerId, 10) : null;
-    const assignedWorker = teamMembers.find(m => m.id === workerId);
-    data.assignedWorkerId = workerId;
+    const workerId = data.assignedWorkerId ? normalizeId(data.assignedWorkerId) : null;
+    const assignedWorker = teamMembers.find(m => idsEqual(m.id, workerId));
+    data.assignedWorkerId = assignedWorker ? assignedWorker.id : workerId;
+    data.assignedAuthUid = assignedWorker?.authUid || null;
     data.assignedWorkerName = assignedWorker ? assignedWorker.name : '';
     data.workType = data.workType || 'Hardware & IoT';
     data.workerDeadline = data.workerDeadline || '';
@@ -1158,6 +1138,7 @@ export async function openProjectModal(order = null) {
       let savedProjectId;
       if (isEdit) {
         data.id = order.id;
+        if (order.displayId !== undefined) data.displayId = order.displayId;
         data.createdAt = order.createdAt;
         data.materialOrderId = order.materialOrderId;
         data.batchId = order.batchId || '';
@@ -1182,14 +1163,14 @@ export async function openProjectModal(order = null) {
       if (shouldAutoCreateMaterial) {
         const linkedMat = await autoCreateLinkedMaterialOrder(data, bomItems);
         if (linkedMat) {
-          showToast(`Linked Material Order #${linkedMat.id} synced for Wholesaler Procurement`, 'info');
+          showToast(`Linked Material Order #${getDisplayId(linkedMat)} synced for Wholesaler Procurement`, 'info');
         }
       }
 
-      overlay.classList.add('hidden');
+      closeModalOverlay();
       await loadProjectOrders();
       renderProjectStats();
-      updateBadges();
+      await updateBadges();
     } catch (err) {
       showToast('Error saving order: ' + err.message, 'error');
     }
@@ -1197,7 +1178,10 @@ export async function openProjectModal(order = null) {
 }
 
 async function updateBadges() {
-  const count = currentOrders.length;
+  const totalCount = await count('projectOrders');
   const badge = document.getElementById('badge-projects');
-  if (badge) badge.textContent = count;
+  const bottomBadge = document.getElementById('bottom-badge-projects');
+  if (badge) badge.textContent = totalCount;
+  if (bottomBadge) bottomBadge.textContent = totalCount;
+  window.dispatchEvent(new CustomEvent('pm-badges-dirty'));
 }

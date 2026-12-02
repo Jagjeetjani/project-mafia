@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Invoice & Profit Calculation Engine (matching C:\INVOICE\calculator.py)
  * 
@@ -15,13 +16,37 @@
  *   9. Grand Total = Subtotal + GST + Delivery + Round Off (clean integer)
  */
 
+import { getLocalDateString } from './utils.js';
+
+/**
+ * Normalize GST rate inputs into a canonical decimal ratio (e.g. 0.18 for 18%).
+ * Heals legacy percentage values stored > 1 (e.g. 5, 12, 18, 28) without affecting 0..1 decimals.
+ * @param {number | string | null | undefined} rawRate
+ * @param {number} [fallback=0.18]
+ * @returns {number}
+ */
+export function normalizeGstRate(rawRate, fallback = 0.18) {
+  if (rawRate === undefined || rawRate === null || rawRate === '') return fallback;
+  const parsed = typeof rawRate === 'number'
+    ? rawRate
+    : parseFloat(String(rawRate).replace(/%/g, '').trim());
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  if (parsed > 1) {
+    const asDecimal = parsed / 100;
+    return asDecimal <= 1 ? parseFloat(asDecimal.toFixed(4)) : fallback;
+  }
+  return parseFloat(parsed.toFixed(4));
+}
+
 export function calculateInvoice(items = [], deliveryParams = {}, metadata = {}) {
+  const rawDiscount = parseFloat(deliveryParams.discount !== undefined ? deliveryParams.discount : (metadata.discount || 0)) || 0;
   const delivery = {
     deliveryService: deliveryParams.deliveryService || "Direct Handover / Self Pickup",
     paidDeliveryFee: parseFloat(deliveryParams.paidDeliveryFee) || 0,
     packagingMisc: parseFloat(deliveryParams.packagingMisc) || 0,
     customerDeliveryFeeAmount: parseFloat(deliveryParams.customerDeliveryFeeAmount !== undefined ? deliveryParams.customerDeliveryFeeAmount : 50),
-    deliveryThreshold: parseFloat(deliveryParams.deliveryThreshold !== undefined ? deliveryParams.deliveryThreshold : 700)
+    deliveryThreshold: parseFloat(deliveryParams.deliveryThreshold !== undefined ? deliveryParams.deliveryThreshold : 700),
+    discount: Math.max(0, rawDiscount)
   };
 
   let subtotal = 0;
@@ -29,30 +54,44 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
   const calculatedItems = [];
 
   for (const item of items) {
-    const qty = parseInt(item.quantity || item.qty, 10) || 1;
-    const wholesaleUnitCost = parseFloat(item.wholesale_unit_cost !== undefined ? item.wholesale_unit_cost : (item.wholesaleCost || 0));
-    const gstRate = parseFloat(item.gst_rate !== undefined ? item.gst_rate : 0.18);
+    const rawQty = parseFloat(item.quantity !== undefined ? item.quantity : (item.qty !== undefined ? item.qty : 1));
+    const qty = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 1;
+    const wholesaleUnitCost = parseFloat(item.wholesale_unit_cost !== undefined ? item.wholesale_unit_cost : (item.wholesaleCost || 0)) || 0;
+    const gstRate = (item.gst_rate !== undefined && item.gst_rate !== null && item.gst_rate !== '')
+      ? normalizeGstRate(item.gst_rate, 0.18)
+      : (item.gstPct !== undefined && item.gstPct !== null && item.gstPct !== ''
+          ? normalizeGstRate(parseFloat(item.gstPct) / 100, 0.18)
+          : 0.18);
 
-    // Step 1: Pre-tax price is a rounded integer.
-    // If not manually specified, calculate from wholesale with 25% target margin:
-    let unitPriceExclTax = parseFloat(item.unit_price_excl_tax !== undefined ? item.unit_price_excl_tax : (item.unitPriceExclTax || 0));
-    if (unitPriceExclTax <= 0 && wholesaleUnitCost > 0) {
+    // Step 1: Resolve unit price excl. tax (explicit pre-tax -> back-calculate from tax-inclusive -> 25% target margin).
+    const rawExcl = parseFloat(item.unit_price_excl_tax !== undefined ? item.unit_price_excl_tax : (item.unitPriceExclTax || 0)) || 0;
+    const rawIncl = parseFloat(item.unit_price_incl_gst !== undefined ? item.unit_price_incl_gst : (item.unitPriceInclGst || 0)) || 0;
+    let unitPriceExclTax = 0;
+    if (rawExcl > 0) {
+      unitPriceExclTax = parseFloat(rawExcl.toFixed(2));
+    } else if (rawIncl > 0) {
+      unitPriceExclTax = parseFloat((rawIncl / (1.0 + gstRate)).toFixed(2));
+    } else if (wholesaleUnitCost > 0) {
       const targetIncl = wholesaleUnitCost * 1.25;
       unitPriceExclTax = Math.round(targetIncl / (1.0 + gstRate));
-    } else {
-      unitPriceExclTax = Math.round(unitPriceExclTax);
     }
 
-    // Step 2: Unit Price Incl. GST
+    // Step 2: Unit Price Incl. GST & optional per-item pre-tax discount
     const unitPriceInclGst = parseFloat((unitPriceExclTax * (1.0 + gstRate)).toFixed(2));
+    const grossLineExcl = parseFloat((unitPriceExclTax * qty).toFixed(2));
+    const flatDisc = Math.max(0, parseFloat(item.discount) || 0);
+    const pctDisc = Math.max(0, Math.min(100, parseFloat(item.discount_pct) || 0));
+    const itemDiscount = parseFloat(Math.min(grossLineExcl, flatDisc + (grossLineExcl * pctDisc) / 100).toFixed(2));
+    const lineTotalExclTax = parseFloat((grossLineExcl - itemDiscount).toFixed(2));
 
-    // Step 3: Line totals
-    const lineTotalExclTax = parseFloat((unitPriceExclTax * qty).toFixed(2));
-    const lineTotal = parseFloat((qty * unitPriceInclGst).toFixed(2));
+    const lineTotal = itemDiscount > 0
+      ? parseFloat((lineTotalExclTax * (1.0 + gstRate)).toFixed(2))
+      : parseFloat((qty * unitPriceInclGst).toFixed(2));
+    const lineGst = parseFloat((lineTotal - lineTotalExclTax).toFixed(2));
 
     subtotal += lineTotalExclTax;
 
-    // Step 4: Wholesale cost and gross profit per item
+    // Step 3: Wholesale cost and gross profit per item
     const wholesaleTotal = parseFloat((qty * wholesaleUnitCost).toFixed(2));
     const grossProfit = parseFloat((lineTotal - wholesaleTotal).toFixed(2));
 
@@ -66,9 +105,12 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
       quantity: qty,
       wholesale_unit_cost: wholesaleUnitCost,
       unit_price_excl_tax: unitPriceExclTax,
+      discount: itemDiscount,
       gst_rate: gstRate,
+      gst_pct: parseFloat((gstRate * 100).toFixed(2)),
       unit_price_incl_gst: unitPriceInclGst,
       line_total_excl_tax: lineTotalExclTax,
+      line_gst: lineGst,
       line_total: lineTotal,
       wholesale_total: wholesaleTotal,
       gross_profit: grossProfit,
@@ -78,10 +120,12 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
   }
 
   subtotal = parseFloat(subtotal.toFixed(2));
-  const totalGst = parseFloat((subtotal * 0.18).toFixed(2));
+  const totalGst = parseFloat(calculatedItems.reduce((sum, i) => sum + i.line_gst, 0).toFixed(2));
 
-  // Delivery Rule: If product bill (subtotal + GST) < ₹700, add delivery fee
-  const productBill = parseFloat((subtotal + totalGst).toFixed(2));
+  // Delivery Rule: If net bill after order discount (subtotal + GST - discount) < threshold, add delivery fee
+  const grossBill = parseFloat((subtotal + totalGst).toFixed(2));
+  const appliedDiscount = parseFloat(Math.min(grossBill, delivery.discount).toFixed(2));
+  const productBill = parseFloat((grossBill - appliedDiscount).toFixed(2));
   let deliveryFeeCharged = 0;
   if (productBill > 0 && productBill < delivery.deliveryThreshold) {
     deliveryFeeCharged = delivery.customerDeliveryFeeAmount;
@@ -96,7 +140,7 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
   totalWholesaleCost = parseFloat(totalWholesaleCost.toFixed(2));
   const grossProfitFromProducts = parseFloat(calculatedItems.reduce((sum, i) => sum + i.gross_profit, 0).toFixed(2));
   const deliveryExpense = parseFloat((delivery.paidDeliveryFee + delivery.packagingMisc).toFixed(2));
-  const finalNetProfit = parseFloat((grossProfitFromProducts - deliveryExpense + deliveryFeeCharged).toFixed(2));
+  const finalNetProfit = parseFloat((grossProfitFromProducts - appliedDiscount - deliveryExpense + deliveryFeeCharged).toFixed(2));
 
   const finalNetMarginOnWholesalePct = totalWholesaleCost > 0
     ? parseFloat(((finalNetProfit / totalWholesaleCost) * 100).toFixed(2))
@@ -111,6 +155,7 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
     customer: {
       subtotal,
       total_gst: totalGst,
+      discount: appliedDiscount,
       delivery_fee: deliveryFeeCharged,
       is_free_delivery: deliveryFeeCharged === 0 && productBill >= delivery.deliveryThreshold,
       product_bill: productBill,
@@ -133,7 +178,7 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
       delivery_address: metadata.delivery_address || metadata.customerAddress || "N/A",
       order_notes: metadata.order_notes || metadata.notes || "",
       invoice_no: metadata.invoice_no || metadata.invoiceNumber || generateDefaultInvoiceNo(),
-      invoice_date: metadata.invoice_date || metadata.date || new Date().toISOString().split('T')[0],
+      invoice_date: metadata.invoice_date || metadata.date || getLocalDateString(),
       order_type: metadata.order_type || metadata.orderType || "Component Order",
       payment_status: metadata.payment_status || metadata.paymentStatus || "Pending",
       component_order_id: metadata.component_order_id !== undefined ? metadata.component_order_id : null
