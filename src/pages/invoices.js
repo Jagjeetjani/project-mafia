@@ -38,7 +38,8 @@ export function parseComponentsFromText(text, catalog = []) {
       name: matched ? matched.name : name,
       quantity: qty,
       wholesale_unit_cost: matched ? (matched.wholesale_unit_cost || 0) : 0,
-      selling_unit_price: 0
+      selling_unit_price: 0,
+      autoPrice: true
     });
   });
   return items;
@@ -319,7 +320,7 @@ function bindInvoiceEvents() {
       const id = normalizeId(toOrderBtn.dataset.id);
       const invoice = invoices.find(i => idsEqual(i.id, id));
       if (invoice) {
-        await createComponentOrderFromInvoice(invoice);
+        await createComponentOrderFromInvoice(invoice, { triggerBtn: toOrderBtn });
       }
       return;
     }
@@ -390,9 +391,12 @@ function bindInvoiceEvents() {
   });
 
   // Export/Sync preview invoice items list to Component Order
-  document.getElementById('btn-export-to-component-order')?.addEventListener('click', async () => {
+  document.getElementById('btn-export-to-component-order')?.addEventListener('click', async (e) => {
     if (!currentViewingInvoice) return;
-    await createComponentOrderFromInvoice(currentViewingInvoice);
+    const triggerBtn = /** @type {HTMLButtonElement | null} */ (
+      document.getElementById('btn-export-to-component-order') || e.currentTarget
+    );
+    await createComponentOrderFromInvoice(currentViewingInvoice, { triggerBtn });
   });
 
   // WhatsApp button in preview
@@ -408,10 +412,113 @@ function bindInvoiceEvents() {
   });
 }
 
+let isPushingComponentOrder = false;
+
+/**
+ * Format invoice items into Component Order bullet list and total unit count.
+ */
+function summarizeInvoiceOrderItems(items = []) {
+  const safeItems = Array.isArray(items) ? items : [];
+  const formattedItems = safeItems.map(item => {
+    const qty = item.quantity || 1;
+    const name = item.description || item.name || 'Component';
+    return `• ${name} (${qty})`;
+  }).join('\n');
+  const totalQty = safeItems.reduce((sum, it) => sum + (parseFloat(it.quantity) || 1), 0);
+  return { formattedItems, totalQty };
+}
+
+/**
+ * Merge updated invoice totals into an existing linked Component Order while
+ * preserving prior payment history and clamping outstanding balance >= 0.
+ */
+function buildComponentOrderSyncUpdate(existingOrder, {
+  formattedItems,
+  totalQty,
+  custTotal,
+  wholesaleTotal,
+  netProfit,
+  customerName,
+  phone,
+  invoiceId,
+  invoiceNo,
+  isPaid
+}) {
+  const safeTotal = Math.max(0, Number.isFinite(custTotal) ? custTotal : 0);
+  const existingReceived = Math.max(0, parseFloat(existingOrder.received) || 0);
+  const nextReceived = existingReceived > 0 ? existingReceived : (isPaid ? safeTotal : 0);
+  const nextBalance = Math.max(0, parseFloat((safeTotal - nextReceived).toFixed(2)));
+  const resolvedQty = totalQty || existingOrder.qty || 1;
+
+  const updated = {
+    ...existingOrder,
+    materialItem: formattedItems || existingOrder.materialItem,
+    qty: resolvedQty,
+    unitPrice: resolvedQty > 0 ? parseFloat((safeTotal / resolvedQty).toFixed(2)) : safeTotal,
+    totalPrice: safeTotal,
+    received: nextReceived,
+    balance: nextBalance,
+    wholesaleTotal: wholesaleTotal,
+    netProfit: netProfit,
+    customerName: customerName || existingOrder.customerName,
+    contactNo: phone || existingOrder.contactNo,
+    invoiceNo: invoiceNo || existingOrder.invoiceNo || ''
+  };
+  if (invoiceId !== undefined) {
+    updated.invoiceId = invoiceId;
+  }
+  return updated;
+}
+
+/**
+ * Build a new Component Order record from an invoice without legacy GST wording.
+ */
+function buildNewComponentOrderRecord({
+  customerName,
+  orderDate,
+  formattedItems,
+  totalQty,
+  custTotal,
+  wholesaleTotal,
+  netProfit,
+  isPaid,
+  phone,
+  invoiceId,
+  invoiceNo
+}) {
+  const safeTotal = Math.max(0, Number.isFinite(custTotal) ? custTotal : 0);
+  const initialReceived = isPaid ? safeTotal : 0;
+  const record = {
+    customerName: customerName || 'Customer',
+    orderType: 'Component Order',
+    orderDate: orderDate || getLocalDateString(),
+    materialItem: formattedItems,
+    qty: totalQty || 1,
+    unitPrice: totalQty > 0 ? parseFloat((safeTotal / totalQty).toFixed(2)) : safeTotal,
+    totalPrice: safeTotal,
+    received: initialReceived,
+    balance: Math.max(0, parseFloat((safeTotal - initialReceived).toFixed(2))),
+    wholesaleTotal: wholesaleTotal,
+    wholesaler: 'Rajindra Electronics',
+    porterCharge: 0,
+    netProfit: netProfit,
+    orderStatus: 'pending',
+    wholesaleStatus: 'pending',
+    contactNo: phone || '',
+    notes: `From Customer Invoice ${invoiceNo || ''}`,
+    invoiceNo: invoiceNo || ''
+  };
+  if (invoiceId !== undefined) {
+    record.invoiceId = invoiceId;
+  }
+  return record;
+}
+
 /**
  * 1-Click: Create or Update Component Order from Invoice items list
  */
-export async function createComponentOrderFromInvoice(invoice) {
+export async function createComponentOrderFromInvoice(invoice, { triggerBtn = null } = {}) {
+  if (isPushingComponentOrder) return null;
   if (!invoice) return null;
   const items = invoice.items || [];
   if (items.length === 0) {
@@ -419,95 +526,93 @@ export async function createComponentOrderFromInvoice(invoice) {
     return null;
   }
 
-  const formattedItems = items.map(item => {
-    const qty = item.quantity || 1;
-    const name = item.description || item.name || 'Component';
-    return `• ${name} (${qty})`;
-  }).join('\n');
+  isPushingComponentOrder = true;
+  if (triggerBtn) triggerBtn.disabled = true;
 
-  const totalQty = items.reduce((sum, it) => sum + (parseFloat(it.quantity) || 1), 0);
-  const custTotal = parseFloat(invoice.customer?.grand_total || invoice.total || 0);
-  const wholesaleTotal = parseFloat(invoice.internal?.total_wholesale_cost || 0);
-  const netProfit = parseFloat(invoice.internal?.final_net_profit || 0);
-  const paymentStatus = (invoice.metadata?.payment_status || invoice.paymentStatus || '').toLowerCase();
-  const isPaid = paymentStatus === 'paid';
-  const received = isPaid ? custTotal : 0;
-  const balance = custTotal - received;
+  try {
+    const { formattedItems, totalQty } = summarizeInvoiceOrderItems(items);
+    const custTotal = Math.max(0, parseFloat(invoice.customer?.grand_total ?? invoice.customer_grand_total ?? invoice.total ?? 0) || 0);
+    const wholesaleTotal = parseFloat(invoice.internal?.total_wholesale_cost ?? invoice.wholesaler_subtotal ?? 0) || 0;
+    const netProfit = parseFloat(invoice.internal?.final_net_profit ?? invoice.net_profit ?? 0) || 0;
+    const invoiceNo = invoice.metadata?.invoice_no || invoice.invoice_number || invoice.invoiceNumber || '';
+    const paymentStatus = (invoice.metadata?.payment_status || invoice.paymentStatus || '').toLowerCase();
+    const isPaid = paymentStatus === 'paid';
+    const customerName = invoice.metadata?.customer_name || invoice.customerName || invoice.customer_name || 'Customer';
+    const phone = invoice.metadata?.phone || invoice.customer_phone || invoice.customerPhone || '';
+    const orderDate = invoice.metadata?.invoice_date || invoice.invoice_date || invoice.date || getLocalDateString();
 
-  const mappedOrderId = invoice.mappedComponentOrderId || invoice.metadata?.component_order_id;
+    const mappedOrderId = invoice.mappedComponentOrderId || invoice.metadata?.component_order_id;
 
-  if (mappedOrderId) {
-    const materialOrders = await getAll('materialOrders');
-    const existingOrder = materialOrders.find(m => idsEqual(m.id, mappedOrderId));
-    if (existingOrder) {
-      const ordDisp = getDisplayId(existingOrder);
-      const confirmed = await showConfirm(
-        'Update Linked Component Order',
-        `Invoice ${invoice.metadata?.invoice_no || ''} is linked to Component Order #${ordDisp}.\n\nDo you want to sync Component Order #${ordDisp} with these ${items.length} items (${totalQty} units, ₹${custTotal})?`
-      );
-      if (!confirmed) return mappedOrderId;
+    if (mappedOrderId) {
+      const materialOrders = await getAll('materialOrders');
+      const existingOrder = materialOrders.find(m => idsEqual(m.id, mappedOrderId));
+      if (existingOrder) {
+        const ordDisp = getDisplayId(existingOrder);
+        const confirmed = await showConfirm(
+          'Update Linked Component Order',
+          `Invoice ${invoiceNo} is linked to Component Order #${ordDisp}.\n\nDo you want to sync Component Order #${ordDisp} with these ${items.length} items (${totalQty} units, ₹${custTotal})?`
+        );
+        if (!confirmed) return mappedOrderId;
 
-      const updatedOrder = {
-        ...existingOrder,
-        materialItem: formattedItems,
-        qty: totalQty,
-        unitPrice: totalQty > 0 ? parseFloat((custTotal / totalQty).toFixed(2)) : custTotal,
-        totalPrice: custTotal,
-        received: existingOrder.received > 0 ? existingOrder.received : received,
-        balance: custTotal - (existingOrder.received > 0 ? existingOrder.received : received),
-        wholesaleTotal: wholesaleTotal,
-        netProfit: netProfit,
-        customerName: invoice.metadata?.customer_name || existingOrder.customerName,
-        contactNo: invoice.metadata?.phone || existingOrder.contactNo,
-        invoiceId: invoice.id,
-        invoiceNo: invoice.metadata?.invoice_no
-      };
+        const updatedOrder = buildComponentOrderSyncUpdate(existingOrder, {
+          formattedItems,
+          totalQty,
+          custTotal,
+          wholesaleTotal,
+          netProfit,
+          customerName,
+          phone,
+          invoiceId: invoice.id,
+          invoiceNo,
+          isPaid
+        });
 
-      await update('materialOrders', updatedOrder);
-      showToast(`✓ Synced ${items.length} items to Component Order #${mappedOrderId}!`, 'success');
-      await loadInvoices();
-      return mappedOrderId;
+        await update('materialOrders', updatedOrder);
+        showToast(`✓ Synced ${items.length} items to Component Order #${mappedOrderId}!`, 'success');
+        await loadInvoices();
+        return mappedOrderId;
+      }
+    }
+
+    const newOrder = buildNewComponentOrderRecord({
+      customerName,
+      orderDate,
+      formattedItems,
+      totalQty,
+      custTotal,
+      wholesaleTotal,
+      netProfit,
+      isPaid,
+      phone,
+      invoiceId: invoice.id,
+      invoiceNo
+    });
+
+    const newOrderId = await add('materialOrders', newOrder);
+    invoice.mappedComponentOrderId = newOrderId;
+    if (!invoice.metadata) invoice.metadata = {};
+    invoice.metadata.component_order_id = newOrderId;
+    await update('invoices', invoice);
+
+    showToast(`✓ Created Component Order #${newOrderId} from invoice with ${items.length} items!`, 'success');
+    await loadInvoices();
+
+    const exportBtnText = document.getElementById('btn-export-to-component-order-text');
+    if (exportBtnText) {
+      exportBtnText.textContent = `Sync to Component Order #${newOrderId}`;
+    }
+
+    return newOrderId;
+  } catch (err) {
+    console.error('Error pushing invoice to Component Order:', err);
+    showToast('Error pushing invoice to Component Order: ' + (err?.message || 'Unexpected error'), 'error');
+    return null;
+  } finally {
+    isPushingComponentOrder = false;
+    if (triggerBtn && document.body.contains(triggerBtn)) {
+      triggerBtn.disabled = false;
     }
   }
-
-  // Create brand new Component Order in materialOrders
-  const newOrder = {
-    customerName: invoice.metadata?.customer_name || invoice.customerName || 'Customer',
-    orderType: 'Component Order',
-    orderDate: invoice.metadata?.invoice_date || getLocalDateString(),
-    materialItem: formattedItems,
-    qty: totalQty || 1,
-    unitPrice: totalQty > 0 ? parseFloat((custTotal / totalQty).toFixed(2)) : custTotal,
-    totalPrice: custTotal,
-    received: received,
-    balance: balance,
-    wholesaleTotal: wholesaleTotal,
-    wholesaler: 'Rajindra Electronics',
-    porterCharge: 0,
-    netProfit: netProfit,
-    orderStatus: 'pending',
-    wholesaleStatus: 'pending',
-    contactNo: invoice.metadata?.phone || '',
-    notes: `From Customer Invoice ${invoice.metadata?.invoice_no || ''}`,
-    invoiceId: invoice.id,
-    invoiceNo: invoice.metadata?.invoice_no || ''
-  };
-
-  const newOrderId = await add('materialOrders', newOrder);
-  invoice.mappedComponentOrderId = newOrderId;
-  if (!invoice.metadata) invoice.metadata = {};
-  invoice.metadata.component_order_id = newOrderId;
-  await update('invoices', invoice);
-
-  showToast(`✓ Created Component Order #${newOrderId} from invoice with ${items.length} items!`, 'success');
-  await loadInvoices();
-
-  const exportBtnText = document.getElementById('btn-export-to-component-order-text');
-  if (exportBtnText) {
-    exportBtnText.textContent = `Sync to Component Order #${newOrderId}`;
-  }
-
-  return newOrderId;
 }
 
 /**
@@ -537,25 +642,40 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     existingInvoice?.metadata?.component_order_id ||
     (preselectedOrder?.type === 'material' ? preselectedOrder.id : null) || null;
 
-  // Extract initial state cleanly (preserving historical invoice unit rates if opened for inspection)
+  // Extract initial state cleanly (preserving historical GST values verbatim and explicit ₹0 manual overrides)
   let currentItems = [];
   if (existingInvoice && Array.isArray(existingInvoice.items)) {
     currentItems = JSON.parse(JSON.stringify(existingInvoice.items)).map(item => {
+      if (editingHistoricalGst) {
+        const legacy = resolveLegacyGstItemDisplay(item);
+        return {
+          name: item.name || item.description || 'Component',
+          quantity: legacy.qty,
+          wholesale_unit_cost: legacy.wholesaleUnit,
+          selling_unit_price: legacy.inclUnit,
+          _manualSellingRate: true,
+          discount: legacy.hydratedDiscountIncl,
+          discount_pct: legacy.hydratedDiscountPct
+        };
+      }
+
       const qty = parseFloat(item.quantity ?? item.qty ?? 1) || 1;
-      const storedRate = item.selling_unit_price !== undefined
-        ? parseFloat(item.selling_unit_price)
-        : (item.unit_price !== undefined
-            ? parseFloat(item.unit_price)
-            : (editingHistoricalGst
-                ? (parseFloat(item.unit_price_incl_gst) || (qty > 0 && item.line_total ? parseFloat(item.line_total) / qty : 0) || parseFloat(item.unit_price_excl_tax) || 0)
-                : (parseFloat(item.unit_price_excl_tax) || 0)));
-      const cleanRate = Number.isFinite(storedRate) && storedRate > 0 ? storedRate : 0;
+      const rawExplicitRate = item.selling_unit_price !== undefined
+        ? item.selling_unit_price
+        : (item.unit_price !== undefined ? item.unit_price : item.unit_price_excl_tax);
+      const hasExplicitRate = !item.autoPrice &&
+        rawExplicitRate !== undefined &&
+        rawExplicitRate !== null &&
+        String(rawExplicitRate).trim() !== '' &&
+        Number.isFinite(Number(rawExplicitRate)) &&
+        Number(rawExplicitRate) >= 0;
+      const cleanRate = hasExplicitRate ? Math.max(0, Number(rawExplicitRate)) : 0;
       return {
         name: item.name || item.description || 'Component',
         quantity: qty,
         wholesale_unit_cost: Math.max(0, parseFloat(item.wholesale_unit_cost ?? item.wholesaleCost ?? 0) || 0),
         selling_unit_price: cleanRate,
-        _manualSellingRate: cleanRate > 0,
+        _manualSellingRate: hasExplicitRate,
         discount: item.discount || 0,
         discount_pct: item.discount_pct || 0
       };
@@ -569,7 +689,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
 
   const currentDelivery = {
     deliveryService: existingInvoice?.delivery?.deliveryService || "Direct Handover / Self Pickup",
-    paidDeliveryFee: existingInvoice?.delivery?.paidDeliveryFee || 0,
+    paidDeliveryFee: existingInvoice?.delivery?.paidDeliveryFee ?? existingInvoice?.porter_fee ?? 0,
     packagingMisc: existingInvoice?.delivery?.packagingMisc || 0,
     customerDeliveryFeeAmount: existingInvoice?.delivery?.customerDeliveryFeeAmount ?? existingInvoice?.customer_delivery_fee ?? 50,
     deliveryThreshold: existingInvoice?.delivery?.deliveryThreshold ?? 700,
@@ -583,12 +703,109 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     phone: existingInvoice?.metadata?.phone || existingInvoice?.customerPhone || existingInvoice?.customer_phone || preOrderObj?.contactNo || "",
     delivery_address: existingInvoice?.metadata?.delivery_address || existingInvoice?.customerAddress || "",
     order_notes: existingInvoice?.metadata?.order_notes || existingInvoice?.notes || (currentMappedComponentOrderId ? `Component Order #${preOrderObj ? getDisplayId(preOrderObj) : currentMappedComponentOrderId}` : ""),
+    internal_remarks: existingInvoice?.metadata?.internal_remarks ?? existingInvoice?.internal_remarks ?? existingInvoice?.remarks ?? "",
     invoice_no: existingInvoice?.metadata?.invoice_no || existingInvoice?.invoiceNumber || existingInvoice?.invoice_number || generateDefaultInvoiceNo(),
     invoice_date: existingInvoice?.metadata?.invoice_date || existingInvoice?.date || existingInvoice?.invoice_date || (preOrderObj?.orderDate || getLocalDateString()),
     order_type: existingInvoice?.metadata?.order_type || existingInvoice?.orderType || preOrderObj?.orderType || "Component Order",
     payment_status: existingInvoice?.metadata?.payment_status || existingInvoice?.paymentStatus || "Pending",
     component_order_id: currentMappedComponentOrderId
   };
+
+  const archivedSnapshot = editingHistoricalGst ? normalizeInvoiceForDisplay(existingInvoice) : null;
+  const roundNum2 = (v) => parseFloat((Number(v) || 0).toFixed(2));
+  const serializeFinancialState = () => JSON.stringify({
+    items: currentItems.map(it => ({
+      quantity: roundNum2(it.quantity),
+      wholesale_unit_cost: roundNum2(it.wholesale_unit_cost),
+      selling_unit_price: roundNum2(it.selling_unit_price),
+      _manualSellingRate: Boolean(it._manualSellingRate),
+      discount: roundNum2(it.discount),
+      discount_pct: roundNum2(it.discount_pct)
+    })),
+    delivery: {
+      paidDeliveryFee: roundNum2(currentDelivery.paidDeliveryFee),
+      packagingMisc: roundNum2(currentDelivery.packagingMisc),
+      customerDeliveryFeeAmount: roundNum2(currentDelivery.customerDeliveryFeeAmount),
+      deliveryThreshold: roundNum2(currentDelivery.deliveryThreshold),
+      discount: roundNum2(currentDelivery.discount)
+    }
+  });
+  const initialFinancialSignature = editingHistoricalGst ? serializeFinancialState() : '';
+  const hasHistoricalFinancialChanges = () =>
+    editingHistoricalGst && serializeFinancialState() !== initialFinancialSignature;
+
+  function mergeHistoricalMetadata(prevMeta = {}, fallbackSource = {}) {
+    return {
+      ...prevMeta,
+      customer_name: currentMeta.customer_name || 'Customer',
+      phone: currentMeta.phone || 'N/A',
+      delivery_address: currentMeta.delivery_address || 'N/A',
+      order_notes: currentMeta.order_notes || '',
+      internal_remarks: currentMeta.internal_remarks || '',
+      invoice_no: currentMeta.invoice_no || prevMeta.invoice_no || fallbackSource.invoice_number || fallbackSource.invoiceNumber || 'N/A',
+      invoice_date: currentMeta.invoice_date || prevMeta.invoice_date || fallbackSource.invoice_date || fallbackSource.date || getLocalDateString(),
+      order_type: currentMeta.order_type || prevMeta.order_type || 'Component Order',
+      payment_status: currentMeta.payment_status || prevMeta.payment_status || 'Pending',
+      component_order_id: currentMappedComponentOrderId
+    };
+  }
+
+  function buildPreservedHistoricalDraft() {
+    if (!archivedSnapshot) return null;
+    const preserved = JSON.parse(JSON.stringify(archivedSnapshot));
+    preserved.pricingModel = existingInvoice?.pricingModel || 'gst_legacy';
+    preserved.isHistoricalGst = true;
+    preserved.mappedComponentOrderId = currentMappedComponentOrderId;
+    if (Array.isArray(preserved.items) && preserved.items.length === currentItems.length) {
+      preserved.items = preserved.items.map((origIt, idx) => ({
+        ...origIt,
+        name: currentItems[idx]?.name || origIt?.name || origIt?.description || 'Component'
+      }));
+    }
+    preserved.delivery = {
+      ...(preserved.delivery || {}),
+      deliveryService: currentDelivery.deliveryService
+    };
+    preserved.metadata = mergeHistoricalMetadata(preserved.metadata || {}, existingInvoice || {});
+    return preserved;
+  }
+
+  function buildPreservedHistoricalSaveRecord() {
+    const saved = JSON.parse(JSON.stringify(existingInvoice));
+    saved.pricingModel = existingInvoice.pricingModel || 'gst_legacy';
+    saved.isHistoricalGst = true;
+    saved.mappedComponentOrderId = currentMappedComponentOrderId;
+    saved.updatedAt = new Date().toISOString();
+    if (Array.isArray(saved.items) && saved.items.length === currentItems.length) {
+      saved.items = saved.items.map((origIt, idx) => ({
+        ...origIt,
+        name: currentItems[idx]?.name || origIt?.name || origIt?.description || 'Component'
+      }));
+    }
+    saved.delivery = {
+      ...(saved.delivery && typeof saved.delivery === 'object' ? saved.delivery : {}),
+      deliveryService: currentDelivery.deliveryService
+    };
+    saved.metadata = mergeHistoricalMetadata(
+      (saved.metadata && typeof saved.metadata === 'object') ? saved.metadata : {},
+      saved
+    );
+    if ('customer_name' in saved) saved.customer_name = saved.metadata.customer_name;
+    if ('customerName' in saved) saved.customerName = saved.metadata.customer_name;
+    if ('customer_phone' in saved) saved.customer_phone = saved.metadata.phone;
+    if ('customerPhone' in saved) saved.customerPhone = saved.metadata.phone;
+    if ('customerAddress' in saved) saved.customerAddress = saved.metadata.delivery_address;
+    if ('notes' in saved) saved.notes = saved.metadata.order_notes;
+    if ('internal_remarks' in saved) saved.internal_remarks = saved.metadata.internal_remarks;
+    if ('remarks' in saved) saved.remarks = saved.metadata.internal_remarks;
+    if ('invoice_number' in saved) saved.invoice_number = saved.metadata.invoice_no;
+    if ('invoiceNumber' in saved) saved.invoiceNumber = saved.metadata.invoice_no;
+    if ('invoice_date' in saved) saved.invoice_date = saved.metadata.invoice_date;
+    if ('date' in saved) saved.date = saved.metadata.invoice_date;
+    if ('orderType' in saved) saved.orderType = saved.metadata.order_type;
+    if ('paymentStatus' in saved) saved.paymentStatus = saved.metadata.payment_status;
+    return saved;
+  }
 
   // Extract catalog categories
   const categories = Array.from(new Set(catalog.map(c => c.category || 'General'))).sort();
@@ -611,8 +828,8 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
 
     <div class="modal-body" style="display:flex; flex-direction:column; gap:20px;">
       ${editingHistoricalGst ? `
-        <div style="background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); color:#fbbf24; padding:10px 14px; border-radius:var(--radius-sm); font-size:0.8rem;">
-          <strong>Archived GST Record:</strong> Stored historical totals are preserved read-only in Preview. Saving changes here updates this invoice using the non-GST 25% markup pricing model.
+        <div id="historical-gst-banner" style="background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); color:#fbbf24; padding:10px 14px; border-radius:var(--radius-sm); font-size:0.8rem;">
+          <strong>Archived GST Record:</strong> Financial figures and GST totals are preserved read-only. Metadata edits (notes, payment status, internal remarks) keep original GST data intact; editing financial values will prompt before converting to the non-GST model.
         </div>
       ` : ''}
       
@@ -818,9 +1035,15 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
             🧾 Customer Bill Summary
           </strong>
           <div class="invoice-summary-row">
-            <span>Subtotal:</span>
+            <span id="sum-subtotal-label">${editingHistoricalGst ? 'Subtotal (Taxable):' : 'Subtotal:'}</span>
             <span id="sum-subtotal" class="font-mono">₹0.00</span>
           </div>
+          ${editingHistoricalGst ? `
+          <div class="invoice-summary-row" id="sum-archived-gst-row">
+            <span>Total GST (Archived):</span>
+            <span id="sum-archived-gst" class="font-mono">₹0.00</span>
+          </div>
+          ` : ''}
           <div class="invoice-summary-row" id="sum-discount-row" style="display:none; color:#10b981;">
             <span>Discount:</span>
             <span id="sum-discount" class="font-mono">- ₹0.00</span>
@@ -865,6 +1088,10 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
             <span>Plus: Delivery Fee Charged:</span>
             <span id="profit-delivery-charged" class="font-mono">+ ₹0.00</span>
           </div>
+          <div class="invoice-summary-row" id="profit-roundoff-row" style="display:none;">
+            <span>Round Off Adjustment:</span>
+            <span id="profit-roundoff" class="font-mono">₹0.00</span>
+          </div>
           <div class="invoice-summary-row profit-total-row">
             <span>FINAL NET PROFIT:</span>
             <span id="profit-net" class="font-mono">₹0.00</span>
@@ -876,10 +1103,16 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         </div>
       </div>
 
-      <!-- Notes -->
-      <div class="form-group full-width">
-        <label class="form-label">Order Notes / Terms</label>
-        <textarea class="form-textarea" id="inv-notes" placeholder="Special requirements, pickup timing, component details...">${escapeHtml(currentMeta.order_notes)}</textarea>
+      <!-- Notes & Internal Remarks -->
+      <div class="form-grid">
+        <div class="form-group">
+          <label class="form-label">Order Notes / Terms</label>
+          <textarea class="form-textarea" id="inv-notes" placeholder="Special requirements, pickup timing, component details...">${escapeHtml(currentMeta.order_notes)}</textarea>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Internal Remarks (Private)</label>
+          <textarea class="form-textarea" id="inv-internal-remarks" placeholder="Internal notes, payment reference, verification remarks...">${escapeHtml(currentMeta.internal_remarks)}</textarea>
+        </div>
       </div>
 
     </div>
@@ -911,21 +1144,34 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   // Helper to re-render items and recalculate
   let calculatedData = null;
 
-  function syncRowCalculatedCells() {
+  function getActiveDisplayData() {
+    if (editingHistoricalGst && !hasHistoricalFinancialChanges()) {
+      return buildPreservedHistoricalDraft();
+    }
+    return calculatedData;
+  }
+
+  function syncRowCalculatedCells(displayData) {
+    const activeItems = displayData?.items || calculatedData.items;
     const rows = itemsContainer.querySelectorAll('.invoice-item-calc-row');
-    calculatedData.items.forEach((item, idx) => {
+    activeItems.forEach((item, idx) => {
       const row = rows[idx];
       if (!row) return;
       const sellingInput = /** @type {HTMLInputElement | null} */ (row.querySelector('.item-input-selling'));
       const lineTotalEl = row.querySelector('.item-line-total');
       const marginEl = row.querySelector('.item-margin-pill');
-      if (sellingInput && document.activeElement !== sellingInput) {
-        sellingInput.value = String(item.selling_unit_price);
+      const displaySellingRate = item.selling_unit_price !== undefined
+        ? item.selling_unit_price
+        : currentItems[idx]?.selling_unit_price;
+      if (sellingInput && document.activeElement !== sellingInput && displaySellingRate !== undefined) {
+        sellingInput.value = String(displaySellingRate);
       }
-      if (lineTotalEl) lineTotalEl.textContent = `₹${item.line_total.toFixed(2)}`;
+      const lineTotalNum = Number(item.line_total ?? 0);
+      if (lineTotalEl) lineTotalEl.textContent = `₹${lineTotalNum.toFixed(2)}`;
       if (marginEl) {
-        marginEl.textContent = `${item.net_margin_pct > 0 ? '+' : ''}${item.net_margin_pct.toFixed(0)}%`;
-        marginEl.className = `margin-pill item-margin-pill ${item.net_margin_pct >= 24 ? 'high' : item.net_margin_pct >= 15 ? 'mid' : 'low'}`;
+        const marginPctNum = Number(item.net_margin_pct ?? 0);
+        marginEl.textContent = `${marginPctNum > 0 ? '+' : ''}${marginPctNum.toFixed(0)}%`;
+        marginEl.className = `margin-pill item-margin-pill ${marginPctNum >= 24 ? 'high' : marginPctNum >= 15 ? 'mid' : 'low'}`;
       }
     });
   }
@@ -947,6 +1193,10 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     currentMeta.phone = document.getElementById('inv-phone').value.trim();
     currentMeta.delivery_address = document.getElementById('inv-address').value.trim();
     currentMeta.order_notes = document.getElementById('inv-notes').value.trim();
+    const internalRemarksEl = /** @type {HTMLTextAreaElement | null} */ (document.getElementById('inv-internal-remarks'));
+    if (internalRemarksEl) {
+      currentMeta.internal_remarks = internalRemarksEl.value.trim();
+    }
     currentMeta.invoice_no = document.getElementById('inv-invoice-no').value.trim();
     currentMeta.invoice_date = document.getElementById('inv-date').value;
     currentMeta.order_type = document.getElementById('inv-order-type').value;
@@ -956,12 +1206,23 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
       name: it.name,
       quantity: it.quantity,
       wholesale_unit_cost: Math.max(0, parseFloat(it.wholesale_unit_cost) || 0),
-      selling_unit_price: it._manualSellingRate ? Math.max(0, parseFloat(it.selling_unit_price) || 0) : 0,
-      autoPrice: !it._manualSellingRate && !(parseFloat(it.selling_unit_price) > 0),
+      selling_unit_price: it._manualSellingRate ? Math.max(0, parseFloat(it.selling_unit_price) || 0) : undefined,
+      autoPrice: !it._manualSellingRate,
       discount: it.discount || 0,
       discount_pct: it.discount_pct || 0
     }));
     calculatedData = calculateInvoice(safeCalculationItems, currentDelivery, currentMeta);
+
+    const preservedHistoricalActive = editingHistoricalGst && !hasHistoricalFinancialChanges();
+    const displayData = preservedHistoricalActive ? buildPreservedHistoricalDraft() : calculatedData;
+    const displayItems = displayData?.items || calculatedData.items;
+
+    const bannerEl = document.getElementById('historical-gst-banner');
+    if (bannerEl) {
+      bannerEl.innerHTML = preservedHistoricalActive
+        ? '<strong>Archived GST Record:</strong> Financial figures and GST totals are preserved read-only. Metadata edits (notes, payment status, internal remarks) keep original GST data intact; editing financial values will prompt before converting to the non-GST model.'
+        : '<strong>Pending Non-GST Conversion:</strong> Financial values were edited. Saving will ask for confirmation before converting this archived GST invoice to the GST-free 25% markup model.';
+    }
 
     itemsCountEl.textContent = currentItems.length;
 
@@ -977,10 +1238,10 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     });
 
     const existingRows = itemsContainer.querySelectorAll('.invoice-item-calc-row');
-    const canPatchInPlace = !rebuildRows && existingRows.length === calculatedData.items.length;
+    const canPatchInPlace = !rebuildRows && existingRows.length === displayItems.length;
 
     if (canPatchInPlace) {
-      syncRowCalculatedCells();
+      syncRowCalculatedCells(displayData);
     } else if (currentItems.length === 0) {
       itemsContainer.innerHTML = `
         <div style="text-align:center; padding:24px; color:var(--text-tertiary); font-size:0.85rem;">
@@ -988,7 +1249,14 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         </div>
       `;
     } else {
-      itemsContainer.innerHTML = calculatedData.items.map((item, idx) => `
+      itemsContainer.innerHTML = displayItems.map((item, idx) => {
+        const displaySellingRate = item.selling_unit_price !== undefined
+          ? item.selling_unit_price
+          : (currentItems[idx]?.selling_unit_price ?? 0);
+        const lineTotalNum = Number(item.line_total ?? 0);
+        const wholesaleUnitNum = Number(item.wholesale_unit_cost ?? currentItems[idx]?.wholesale_unit_cost ?? 0);
+        const marginPctNum = Number(item.net_margin_pct ?? 0);
+        return `
         <div class="invoice-item-calc-row" style="grid-template-columns: 2.3fr 0.8fr 1fr 1fr ${showInternal ? '1fr 1fr' : ''} auto;">
           <div>
             <input type="text" class="form-input item-input-name" data-idx="${idx}" value="${escapeHtml(item.name)}" style="padding:4px 8px; font-size:0.82rem;" />
@@ -999,18 +1267,18 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
             <button type="button" class="btn-xs btn-secondary btn-qty-inc" data-idx="${idx}" style="padding:2px 5px;">+</button>
           </div>
           <div>
-            <input type="number" step="0.01" min="0" class="form-input item-input-selling" data-idx="${idx}" value="${item.selling_unit_price}" style="padding:4px 8px; font-size:0.82rem; text-align:right;" />
+            <input type="number" step="0.01" min="0" class="form-input item-input-selling" data-idx="${idx}" value="${displaySellingRate}" style="padding:4px 8px; font-size:0.82rem; text-align:right;" />
           </div>
           <div class="item-line-total" style="text-align:right; font-size:0.85rem; font-weight:700; color:var(--text-primary);">
-            ₹${item.line_total.toFixed(2)}
+            ₹${lineTotalNum.toFixed(2)}
           </div>
           ${showInternal ? `
             <div style="text-align:right; font-size:0.82rem; color:#d97706;">
-              <input type="number" step="0.01" min="0" class="form-input item-input-wholesale" data-idx="${idx}" value="${item.wholesale_unit_cost}" style="padding:4px 6px; font-size:0.8rem; text-align:right; color:#d97706;" />
+              <input type="number" step="0.01" min="0" class="form-input item-input-wholesale" data-idx="${idx}" value="${wholesaleUnitNum}" style="padding:4px 6px; font-size:0.8rem; text-align:right; color:#d97706;" />
             </div>
             <div style="text-align:center; font-size:0.8rem;">
-              <span class="margin-pill item-margin-pill ${item.net_margin_pct >= 24 ? 'high' : item.net_margin_pct >= 15 ? 'mid' : 'low'}">
-                ${item.net_margin_pct > 0 ? '+' : ''}${item.net_margin_pct.toFixed(0)}%
+              <span class="margin-pill item-margin-pill ${marginPctNum >= 24 ? 'high' : marginPctNum >= 15 ? 'mid' : 'low'}">
+                ${marginPctNum > 0 ? '+' : ''}${marginPctNum.toFixed(0)}%
               </span>
             </div>
           ` : ''}
@@ -1020,12 +1288,29 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
             </button>
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
     }
 
-    // Update Customer Summary (Zero GST)
-    const cust = calculatedData.customer;
+    // Update Customer Summary (preserves archived GST figures when editing metadata only)
+    const cust = displayData?.customer || calculatedData.customer;
+    const subtotalLabel = document.getElementById('sum-subtotal-label');
+    if (subtotalLabel) {
+      subtotalLabel.textContent = preservedHistoricalActive ? 'Subtotal (Taxable):' : 'Subtotal:';
+    }
     document.getElementById('sum-subtotal').textContent = formatCurrency(cust.subtotal);
+
+    const archivedGstRow = document.getElementById('sum-archived-gst-row');
+    const archivedGstVal = document.getElementById('sum-archived-gst');
+    if (archivedGstRow && archivedGstVal) {
+      if (preservedHistoricalActive) {
+        archivedGstRow.style.display = 'flex';
+        archivedGstVal.textContent = formatCurrency(cust.total_gst || 0);
+      } else {
+        archivedGstRow.style.display = 'none';
+      }
+    }
+
     const discRow = document.getElementById('sum-discount-row');
     const discVal = document.getElementById('sum-discount');
     if (discRow && discVal) {
@@ -1048,7 +1333,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     document.getElementById('sum-grand-total').textContent = formatCurrency(cust.grand_total);
 
     // Update Internal Profit Summary
-    const intnl = calculatedData.internal;
+    const intnl = displayData?.internal || calculatedData.internal;
     document.getElementById('profit-wholesale').textContent = formatCurrency(intnl.total_wholesale_cost);
     document.getElementById('profit-gross').textContent = formatCurrency(intnl.gross_profit_products);
     const profitDiscRow = document.getElementById('profit-discount-row');
@@ -1063,10 +1348,22 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     }
     document.getElementById('profit-expense').textContent = '- ' + formatCurrency(intnl.delivery_expense);
     document.getElementById('profit-delivery-charged').textContent = '+ ' + formatCurrency(intnl.delivery_fee_charged);
+    const profitRoundRow = document.getElementById('profit-roundoff-row');
+    const profitRoundVal = document.getElementById('profit-roundoff');
+    if (profitRoundRow && profitRoundVal) {
+      const roundVal = Number(cust.round_off || 0);
+      if (Math.abs(roundVal) >= 0.005) {
+        profitRoundRow.style.display = 'flex';
+        profitRoundVal.textContent = `${roundVal >= 0 ? '+ ' : '- '}${formatCurrency(Math.abs(roundVal))}`;
+        profitRoundRow.style.color = roundVal >= 0 ? '#10b981' : '#ef4444';
+      } else {
+        profitRoundRow.style.display = 'none';
+      }
+    }
     document.getElementById('profit-net').textContent = formatCurrency(intnl.final_net_profit);
 
     const marginBadge = document.getElementById('profit-margin-badge');
-    const margin = intnl.final_net_margin_on_wholesale_pct;
+    const margin = Number(intnl.final_net_margin_on_wholesale_pct || 0);
     marginBadge.textContent = `${margin > 0 ? '+' : ''}${margin.toFixed(1)}%`;
     marginBadge.className = `margin-pill ${margin >= 24 ? 'high' : margin >= 15 ? 'mid' : 'low'}`;
   }
@@ -1134,95 +1431,98 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   });
 
   // Modal 1-click Push List to Component Order
+  let isPushing = false;
   document.getElementById('btn-modal-push-to-order')?.addEventListener('click', async () => {
+    if (isPushing) return;
     if (currentItems.length === 0) {
       showToast('Please add items to this invoice first', 'warning');
       return;
     }
-    recalculateAndRender();
 
-    const formattedItems = currentItems.map(item => {
-      const qty = item.quantity || 1;
-      const name = item.name || 'Component';
-      return `• ${name} (${qty})`;
-    }).join('\n');
-    const totalQty = currentItems.reduce((sum, it) => sum + (parseFloat(it.quantity) || 1), 0);
-    const custTotal = parseFloat(calculatedData?.customer?.grand_total || 0);
-    const wholesaleTotal = parseFloat(calculatedData?.internal?.total_wholesale_cost || 0);
-    const netProfit = parseFloat(calculatedData?.internal?.final_net_profit || 0);
-    const custName = document.getElementById('inv-customer-name')?.value.trim() || 'Customer';
-    const phone = document.getElementById('inv-phone')?.value.trim() || '';
-    const dateVal = document.getElementById('inv-date')?.value || getLocalDateString();
-    const invNo = document.getElementById('inv-invoice-no')?.value.trim() || 'INV';
-    const isPaid = (document.getElementById('inv-payment-status')?.value || '').toLowerCase() === 'paid';
+    const pushBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-modal-push-to-order'));
+    isPushing = true;
+    if (pushBtn) pushBtn.disabled = true;
 
-    if (currentMappedComponentOrderId) {
-      const existingOrder = materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId));
-      if (existingOrder) {
-        const existingReceived = parseFloat(existingOrder.received) || 0;
-        const nextReceived = isPaid && existingReceived < custTotal ? custTotal : existingReceived;
-        const nextBalance = Math.max(0, parseFloat((custTotal - nextReceived).toFixed(2)));
-        await update('materialOrders', {
-          ...existingOrder,
-          materialItem: formattedItems,
-          qty: totalQty,
-          unitPrice: totalQty > 0 ? parseFloat((custTotal / totalQty).toFixed(2)) : custTotal,
-          totalPrice: custTotal,
-          received: nextReceived,
-          balance: nextBalance,
-          wholesaleTotal: wholesaleTotal,
-          netProfit: netProfit,
-          customerName: custName || existingOrder.customerName,
-          contactNo: phone || existingOrder.contactNo,
-          invoiceNo: invNo
-        });
-        showToast(`✓ Updated Component Order #${currentMappedComponentOrderId} with ${currentItems.length} items!`, 'success');
-        return;
+    try {
+      recalculateAndRender({ rebuildRows: false });
+      const activeData = getActiveDisplayData() || calculatedData;
+
+      const { formattedItems, totalQty } = summarizeInvoiceOrderItems(currentItems);
+      const custTotal = Math.max(0, parseFloat(activeData?.customer?.grand_total || 0) || 0);
+      const wholesaleTotal = parseFloat(activeData?.internal?.total_wholesale_cost || 0) || 0;
+      const netProfit = parseFloat(activeData?.internal?.final_net_profit || 0) || 0;
+      const custName = document.getElementById('inv-customer-name')?.value.trim() || 'Customer';
+      const phone = document.getElementById('inv-phone')?.value.trim() || '';
+      const dateVal = document.getElementById('inv-date')?.value || getLocalDateString();
+      const invNo = document.getElementById('inv-invoice-no')?.value.trim() || 'INV';
+      const isPaid = (document.getElementById('inv-payment-status')?.value || '').toLowerCase() === 'paid';
+
+      if (currentMappedComponentOrderId) {
+        materialOrders = await getAll('materialOrders');
+        const existingOrder = materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId));
+        if (existingOrder) {
+          const updatedOrder = buildComponentOrderSyncUpdate(existingOrder, {
+            formattedItems,
+            totalQty,
+            custTotal,
+            wholesaleTotal,
+            netProfit,
+            customerName: custName,
+            phone,
+            invoiceId: existingInvoice?.id,
+            invoiceNo: invNo,
+            isPaid
+          });
+          await update('materialOrders', updatedOrder);
+          materialOrders = await getAll('materialOrders');
+          showToast(`✓ Updated Component Order #${currentMappedComponentOrderId} with ${currentItems.length} items!`, 'success');
+          return;
+        }
+      }
+
+      const newOrder = buildNewComponentOrderRecord({
+        customerName: custName,
+        orderDate: dateVal,
+        formattedItems,
+        totalQty,
+        custTotal,
+        wholesaleTotal,
+        netProfit,
+        isPaid,
+        phone,
+        invoiceId: existingInvoice?.id,
+        invoiceNo: invNo
+      });
+
+      const newOrderId = await add('materialOrders', newOrder);
+      currentMappedComponentOrderId = newOrderId;
+
+      if (mapSelect) {
+        const opt = document.createElement('option');
+        opt.value = newOrderId;
+        opt.textContent = `#${newOrderId} • ${custName} — ${formattedItems.replace(/[\r\n]+/g, ' ').substring(0, 40)} (${formatCurrency(custTotal)})`;
+        mapSelect.appendChild(opt);
+        mapSelect.value = newOrderId;
+      }
+      if (mapBadge) {
+        mapBadge.className = 'status-badge completed';
+        mapBadge.textContent = `✓ Mapped to Order #${newOrderId}`;
+      }
+      if (unlinkBtn) unlinkBtn.style.display = 'flex';
+      const pushBtnText = document.getElementById('btn-modal-push-to-order-text');
+      if (pushBtnText) pushBtnText.textContent = `Sync List to Order #${newOrderId}`;
+
+      materialOrders = await getAll('materialOrders');
+      showToast(`✓ Created Component Order #${newOrderId} from invoice list!`, 'success');
+    } catch (err) {
+      console.error('Error pushing list to Component Order:', err);
+      showToast('Error pushing to Component Order: ' + (err?.message || 'Unexpected error'), 'error');
+    } finally {
+      isPushing = false;
+      if (pushBtn && document.body.contains(pushBtn)) {
+        pushBtn.disabled = false;
       }
     }
-
-    // Create a new component order
-    const newOrder = {
-      customerName: custName,
-      orderType: 'Component Order',
-      orderDate: dateVal,
-      materialItem: formattedItems,
-      qty: totalQty || 1,
-      unitPrice: totalQty > 0 ? parseFloat((custTotal / totalQty).toFixed(2)) : custTotal,
-      totalPrice: custTotal,
-      received: isPaid ? custTotal : 0,
-      balance: isPaid ? 0 : custTotal,
-      wholesaleTotal: wholesaleTotal,
-      wholesaler: 'Rajindra Electronics',
-      porterCharge: 0,
-      netProfit: netProfit,
-      orderStatus: 'pending',
-      wholesaleStatus: 'pending',
-      contactNo: phone,
-      notes: `From Tax Invoice ${invNo}`,
-      invoiceNo: invNo
-    };
-
-    const newOrderId = await add('materialOrders', newOrder);
-    currentMappedComponentOrderId = newOrderId;
-
-    if (mapSelect) {
-      const opt = document.createElement('option');
-      opt.value = newOrderId;
-      opt.textContent = `#${newOrderId} • ${custName} — ${formattedItems.replace(/[\r\n]+/g, ' ').substring(0, 40)} (${formatCurrency(custTotal)})`;
-      mapSelect.appendChild(opt);
-      mapSelect.value = newOrderId;
-    }
-    if (mapBadge) {
-      mapBadge.className = 'status-badge completed';
-      mapBadge.textContent = `✓ Mapped to Order #${newOrderId}`;
-    }
-    if (unlinkBtn) unlinkBtn.style.display = 'flex';
-    const pushBtnText = document.getElementById('btn-modal-push-to-order-text');
-    if (pushBtnText) pushBtnText.textContent = `Sync List to Order #${newOrderId}`;
-
-    materialOrders = await getAll('materialOrders');
-    showToast(`✓ Created Component Order #${newOrderId} from invoice list!`, 'success');
   });
 
   projectSelect?.addEventListener('change', () => {
@@ -1421,15 +1721,22 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     if (sellingInput) {
       const idx = parseInt(sellingInput.dataset.idx, 10);
       if (currentItems[idx]) {
-        const val = parseFloat(sellingInput.value);
-        if (Number.isFinite(val) && val < 0) {
+        const rawStr = sellingInput.value.trim();
+        const val = parseFloat(rawStr);
+        if (rawStr === '') {
+          // Empty input clears manual override and reverts to Auto 25% Markup
+          currentItems[idx]._invalidSelling = false;
+          currentItems[idx].selling_unit_price = undefined;
+          currentItems[idx]._manualSellingRate = false;
+        } else if (Number.isFinite(val) && val < 0) {
           currentItems[idx]._invalidSelling = true;
           currentItems[idx].selling_unit_price = 0;
           currentItems[idx]._manualSellingRate = false;
-        } else {
+        } else if (Number.isFinite(val) && val >= 0) {
+          // Respect explicit ₹0 and positive manual overrides cleanly
           currentItems[idx]._invalidSelling = false;
-          currentItems[idx].selling_unit_price = Number.isFinite(val) && val > 0 ? val : 0;
-          currentItems[idx]._manualSellingRate = Number.isFinite(val) && val > 0;
+          currentItems[idx].selling_unit_price = val;
+          currentItems[idx]._manualSellingRate = true;
         }
       }
       recalculateAndRender({ rebuildRows: false });
@@ -1467,10 +1774,12 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   document.getElementById('modal-cancel').onclick = () => closeModalOverlay();
   overlay.onclick = (e) => { if (e.target === overlay) closeModalOverlay(); };
 
-  // Copy WhatsApp from modal
+  // Copy WhatsApp from modal (uses preserved historical GST data unless financial edits were made)
   document.getElementById('btn-inv-copy-whatsapp')?.addEventListener('click', async () => {
-    if (!calculatedData) return;
-    const text = generateInvoiceWhatsAppText(calculatedData);
+    recalculateAndRender({ rebuildRows: false });
+    const sourceInvoice = getActiveDisplayData();
+    if (!sourceInvoice) return;
+    const text = generateInvoiceWhatsAppText(sourceInvoice);
     try {
       await navigator.clipboard.writeText(text);
       showToast('✓ WhatsApp message copied to clipboard!', 'success');
@@ -1483,6 +1792,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   let isSavingInvoice = false;
   document.getElementById('btn-save-invoice')?.addEventListener('click', async () => {
     if (isSavingInvoice) return;
+    recalculateAndRender({ rebuildRows: false });
     if (!currentMeta.customer_name) {
       showToast('Please enter Customer Name', 'error');
       return;
@@ -1496,21 +1806,56 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
       return;
     }
 
+    const financialChanged = hasHistoricalFinancialChanges();
+    if (editingHistoricalGst && financialChanged) {
+      const oldGst = formatCurrency(archivedSnapshot?.customer?.total_gst || 0);
+      const oldGrand = formatCurrency(archivedSnapshot?.customer?.grand_total || 0);
+      const newGrand = formatCurrency(calculatedData?.customer?.grand_total || 0);
+      const confirmedConversion = await showConfirm(
+        'Convert Historical GST Invoice?',
+        `Archived invoice ${archivedSnapshot?.metadata?.invoice_no || ''} has stored GST totals (Total GST: ${oldGst}, Archived Total: ${oldGrand}).\n\nSaving financial edits will convert this invoice from gst_legacy to the GST-free 25% markup model (no_gst_v2) with New Grand Total ${newGrand} and no GST.\n\nConfirm to convert and save, or Cancel to keep the original GST record intact.`
+      );
+      if (!confirmedConversion) {
+        showToast('Conversion cancelled — original GST invoice preserved', 'info');
+        return;
+      }
+    }
+
     const saveBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-save-invoice'));
     isSavingInvoice = true;
     if (saveBtn) saveBtn.disabled = true;
 
     try {
-      recalculateAndRender();
+      recalculateAndRender({ rebuildRows: false });
       const previousMappedOrderId = existingInvoice?.mappedComponentOrderId || existingInvoice?.metadata?.component_order_id || null;
 
-      const invoiceRecord = {
-        ...calculatedData,
-        mappedComponentOrderId: currentMappedComponentOrderId,
-        createdAt: isEdit ? existingInvoice.createdAt : new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-      invoiceRecord.metadata.component_order_id = currentMappedComponentOrderId;
+      let invoiceRecord;
+      if (editingHistoricalGst && !financialChanged) {
+        invoiceRecord = buildPreservedHistoricalSaveRecord();
+      } else {
+        invoiceRecord = {
+          ...(isEdit ? existingInvoice : {}),
+          ...calculatedData,
+          isHistoricalGst: false,
+          mappedComponentOrderId: currentMappedComponentOrderId,
+          createdAt: isEdit ? existingInvoice.createdAt : new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        };
+        invoiceRecord.metadata.component_order_id = currentMappedComponentOrderId;
+        if (isEdit && editingHistoricalGst) {
+          // Remove archived flat GST mirrors once user explicitly confirmed conversion to no_gst_v2
+          delete invoiceRecord.total_gst;
+          delete invoiceRecord.customer_subtotal;
+          delete invoiceRecord.customer_product_bill;
+          delete invoiceRecord.customer_delivery_fee;
+          delete invoiceRecord.customer_grand_total;
+          delete invoiceRecord.wholesaler_subtotal;
+          delete invoiceRecord.net_profit;
+          delete invoiceRecord.profit_margin_percent;
+          delete invoiceRecord.is_delivery_free;
+          delete invoiceRecord.porter_fee;
+        }
+      }
 
       let savedInvoiceId;
       if (isEdit) {
@@ -1529,15 +1874,10 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
 
       // Bi-directional link updates with materialOrders
       const syncToOrder = document.getElementById('chk-sync-to-component-order')?.checked;
-      const formattedItems = (invoiceRecord.items || []).map(item => {
-        const qty = item.quantity || 1;
-        const name = item.description || item.name || 'Component';
-        return `• ${name} (${qty})`;
-      }).join('\n');
-      const totalQty = (invoiceRecord.items || []).reduce((sum, it) => sum + (parseFloat(it.quantity) || 1), 0);
-      const custTotal = parseFloat(invoiceRecord.customer?.grand_total || 0);
-      const wholesaleTotal = parseFloat(invoiceRecord.internal?.total_wholesale_cost || 0);
-      const netProfit = parseFloat(invoiceRecord.internal?.final_net_profit || 0);
+      const { formattedItems, totalQty } = summarizeInvoiceOrderItems(invoiceRecord.items || []);
+      const custTotal = Math.max(0, parseFloat(invoiceRecord.customer?.grand_total ?? invoiceRecord.customer_grand_total ?? 0) || 0);
+      const wholesaleTotal = parseFloat(invoiceRecord.internal?.total_wholesale_cost ?? invoiceRecord.wholesaler_subtotal ?? 0) || 0;
+      const netProfit = parseFloat(invoiceRecord.internal?.final_net_profit ?? invoiceRecord.net_profit ?? 0) || 0;
       const isPaid = (invoiceRecord.metadata?.payment_status || '').toLowerCase() === 'paid';
 
       if (previousMappedOrderId && !idsEqual(previousMappedOrderId, currentMappedComponentOrderId)) {
@@ -1554,46 +1894,40 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
       if (currentMappedComponentOrderId) {
         const newOrder = materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId));
         if (newOrder) {
-          const updatedOrder = {
-            ...newOrder,
-            invoiceId: savedInvoiceId,
-            invoiceNo: invoiceRecord.metadata?.invoice_no
-          };
-          if (syncToOrder) {
-            updatedOrder.materialItem = formattedItems || updatedOrder.materialItem;
-            updatedOrder.qty = totalQty || updatedOrder.qty;
-            updatedOrder.unitPrice = totalQty > 0 ? parseFloat((custTotal / totalQty).toFixed(2)) : custTotal;
-            updatedOrder.totalPrice = custTotal;
-            updatedOrder.wholesaleTotal = wholesaleTotal;
-            updatedOrder.netProfit = netProfit;
-            const prevRec = parseFloat(updatedOrder.received) || 0;
-            updatedOrder.received = isPaid && prevRec < custTotal ? custTotal : prevRec;
-            updatedOrder.balance = Math.max(0, parseFloat((custTotal - updatedOrder.received).toFixed(2)));
-          }
+          const updatedOrder = syncToOrder
+            ? buildComponentOrderSyncUpdate(newOrder, {
+                formattedItems,
+                totalQty,
+                custTotal,
+                wholesaleTotal,
+                netProfit,
+                customerName: newOrder.customerName,
+                phone: newOrder.contactNo,
+                invoiceId: savedInvoiceId,
+                invoiceNo: invoiceRecord.metadata?.invoice_no,
+                isPaid
+              })
+            : {
+                ...newOrder,
+                invoiceId: savedInvoiceId,
+                invoiceNo: invoiceRecord.metadata?.invoice_no
+              };
           await update('materialOrders', updatedOrder);
         }
       } else if (syncToOrder && (invoiceRecord.items || []).length > 0) {
-        const newMaterial = {
+        const newMaterial = buildNewComponentOrderRecord({
           customerName: invoiceRecord.metadata?.customer_name || 'Customer',
-          orderType: 'Component Order',
           orderDate: invoiceRecord.metadata?.invoice_date || getLocalDateString(),
-          materialItem: formattedItems,
-          qty: totalQty || 1,
-          unitPrice: totalQty > 0 ? parseFloat((custTotal / totalQty).toFixed(2)) : custTotal,
-          totalPrice: custTotal,
-          received: isPaid ? custTotal : 0,
-          balance: isPaid ? 0 : custTotal,
-          wholesaleTotal: wholesaleTotal,
-          wholesaler: 'Rajindra Electronics',
-          porterCharge: 0,
-          netProfit: netProfit,
-          orderStatus: 'pending',
-          wholesaleStatus: 'pending',
-          contactNo: invoiceRecord.metadata?.phone || '',
-          notes: `From Customer Invoice ${invoiceRecord.metadata?.invoice_no || ''}`,
+          formattedItems,
+          totalQty,
+          custTotal,
+          wholesaleTotal,
+          netProfit,
+          isPaid,
+          phone: invoiceRecord.metadata?.phone || '',
           invoiceId: savedInvoiceId,
           invoiceNo: invoiceRecord.metadata?.invoice_no || ''
-        };
+        });
         const createdOrderId = await add('materialOrders', newMaterial);
         invoiceRecord.mappedComponentOrderId = createdOrderId;
         invoiceRecord.metadata.component_order_id = createdOrderId;
@@ -1615,20 +1949,94 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
 
 /**
  * Identify pre-v1.1 archived invoices that contain stored GST amounts/tax rates.
- * Historical invoices are NEVER rewritten or recalculated under the non-GST pricing model.
+ * Historical invoices are NEVER silently rewritten or recalculated under the non-GST pricing model.
  */
 export function isHistoricalGstInvoice(invoice) {
   if (!invoice || typeof invoice !== 'object') return false;
   if (invoice.pricingModel === 'no_gst_v2') return false;
-  if (invoice.pricingModel === 'gst_legacy' || invoice.isHistoricalGst) return true;
-  if (invoice.customer?.total_gst !== undefined || invoice.total_gst !== undefined || invoice.customer_grand_total !== undefined) {
+  if (invoice.pricingModel === 'gst_legacy' || invoice.isHistoricalGst === true) return true;
+  if (
+    invoice.customer?.total_gst !== undefined ||
+    invoice.total_gst !== undefined ||
+    invoice.customer_grand_total !== undefined ||
+    invoice.customer_subtotal !== undefined
+  ) {
     return true;
   }
   const items = Array.isArray(invoice.items) ? invoice.items : [];
   return items.some(it =>
-    (parseFloat(it?.line_gst) || 0) > 0 ||
-    (it?.unit_price_incl_gst !== undefined && (parseFloat(it.unit_price_incl_gst) || 0) > (parseFloat(it.unit_price_excl_tax) || 0) + 0.005)
+    it?.line_gst !== undefined ||
+    it?.line_total_excl_tax !== undefined ||
+    it?.unit_price_incl_gst !== undefined ||
+    (it?.unit_price_excl_tax !== undefined && ((parseFloat(it?.gst_rate) || 0) > 0 || (parseFloat(it?.gstPct) || 0) > 0))
   );
+}
+
+/**
+ * Resolve a legacy GST item's effective tax-inclusive unit rate, line total, and discount.
+ * Handles legacy pre-tax item discounts consistently across display, WhatsApp, and studio hydration.
+ */
+function resolveLegacyGstItemDisplay(it) {
+  const qty = parseFloat(it?.quantity ?? it?.qty ?? 1) || 1;
+  const excl = parseFloat(it?.unit_price_excl_tax ?? it?.unitPriceExclTax ?? 0) || 0;
+  const normRate = normalizeGstRate(
+    it?.gst_rate ?? (it?.gstPct !== undefined ? parseFloat(it.gstPct) / 100 : undefined),
+    0.18
+  );
+  const inclUnit = it?.unit_price_incl_gst !== undefined
+    ? (parseFloat(it.unit_price_incl_gst) || 0)
+    : (excl > 0
+        ? parseFloat((excl * (1 + normRate)).toFixed(2))
+        : (parseFloat(it?.selling_unit_price ?? it?.unit_price ?? 0) || (qty > 0 && it?.line_total !== undefined ? parseFloat((parseFloat(it.line_total) / qty).toFixed(2)) : 0)));
+
+  const rawFlatDisc = Math.max(0, parseFloat(it?.discount) || 0);
+  const rawPctDisc = Math.max(0, Math.min(100, parseFloat(it?.discount_pct) || 0));
+
+  let resolvedLineTotal = it?.line_total !== undefined ? parseFloat(it.line_total) : NaN;
+  if (!Number.isFinite(resolvedLineTotal)) {
+    const grossExcl = excl > 0 ? excl * qty : (inclUnit * qty) / (1 + normRate);
+    const itemDiscExcl = Math.min(grossExcl, rawFlatDisc + (grossExcl * rawPctDisc) / 100);
+    const netExcl = Math.max(0, grossExcl - itemDiscExcl);
+    resolvedLineTotal = parseFloat((netExcl * (1 + normRate)).toFixed(2));
+  }
+
+  let hydratedDiscountIncl = 0;
+  let hydratedDiscountPct = 0;
+  if (it?.line_total !== undefined && inclUnit > 0) {
+    const grossIncl = parseFloat((inclUnit * qty).toFixed(2));
+    const impliedDisc = parseFloat(Math.max(0, grossIncl - resolvedLineTotal).toFixed(2));
+    if (impliedDisc > 0 || rawFlatDisc > 0 || rawPctDisc > 0) {
+      hydratedDiscountIncl = impliedDisc;
+    }
+  } else if (rawFlatDisc > 0 || rawPctDisc > 0) {
+    hydratedDiscountIncl = rawFlatDisc > 0 ? parseFloat((rawFlatDisc * (1 + normRate)).toFixed(2)) : 0;
+    hydratedDiscountPct = rawPctDisc;
+  }
+
+  const wholesaleUnit = Math.max(0, parseFloat(it?.wholesale_unit_cost ?? it?.wholesaleCost ?? 0) || 0);
+  const wholesaleTotal = it?.wholesale_total !== undefined
+    ? (parseFloat(it.wholesale_total) || 0)
+    : parseFloat((wholesaleUnit * qty).toFixed(2));
+  const grossProfit = it?.gross_profit !== undefined
+    ? (parseFloat(it.gross_profit) || 0)
+    : parseFloat((resolvedLineTotal - wholesaleTotal).toFixed(2));
+  const netMarginPct = it?.net_margin_pct !== undefined
+    ? (parseFloat(it.net_margin_pct) || 0)
+    : (wholesaleTotal > 0 ? parseFloat(((grossProfit / wholesaleTotal) * 100).toFixed(2)) : 0);
+
+  return {
+    qty,
+    exclUnit: excl,
+    normRate,
+    inclUnit,
+    resolvedLineTotal,
+    hydratedDiscountIncl,
+    hydratedDiscountPct,
+    wholesaleUnit,
+    wholesaleTotal,
+    grossProfit,
+    netMarginPct
+  };
 }
 
 /**
@@ -1645,6 +2053,7 @@ export function normalizeInvoiceForDisplay(invoice) {
   const rawDel = (invoice.delivery && typeof invoice.delivery === 'object') ? invoice.delivery : {};
   const rawMeta = (invoice.metadata && typeof invoice.metadata === 'object') ? invoice.metadata : {};
   const rawCust = (invoice.customer && typeof invoice.customer === 'object') ? invoice.customer : {};
+  const rawInternal = (invoice.internal && typeof invoice.internal === 'object') ? invoice.internal : {};
   const toNum = (v) => {
     const n = parseFloat(v);
     return Number.isFinite(n) ? parseFloat(n.toFixed(2)) : 0;
@@ -1653,34 +2062,61 @@ export function normalizeInvoiceForDisplay(invoice) {
   const threshold = Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 700;
 
   if (isHistoricalGstInvoice(invoice)) {
-    const legacySubtotal = rawCust.subtotal !== undefined ? toNum(rawCust.subtotal) : toNum(invoice.customer_subtotal);
-    const legacyGst = rawCust.total_gst !== undefined ? toNum(rawCust.total_gst) : toNum(invoice.total_gst);
+    const normalizedItems = rawItems.map(it => {
+      const legacy = resolveLegacyGstItemDisplay(it);
+      return {
+        ...it,
+        name: it?.name || it?.description || 'Component',
+        quantity: legacy.qty,
+        wholesale_unit_cost: legacy.wholesaleUnit,
+        wholesale_total: legacy.wholesaleTotal,
+        line_total: legacy.resolvedLineTotal,
+        gross_profit: legacy.grossProfit,
+        net_margin_pct: legacy.netMarginPct
+      };
+    });
+
+    const legacySubtotal = rawCust.subtotal !== undefined
+      ? toNum(rawCust.subtotal)
+      : (invoice.customer_subtotal !== undefined
+          ? toNum(invoice.customer_subtotal)
+          : toNum(normalizedItems.reduce((s, it) => s + (parseFloat(it.line_total_excl_tax ?? it.line_subtotal ?? 0) || ((parseFloat(it.unit_price_excl_tax) || 0) * it.quantity)), 0)));
+    const legacyGst = rawCust.total_gst !== undefined
+      ? toNum(rawCust.total_gst)
+      : (invoice.total_gst !== undefined
+          ? toNum(invoice.total_gst)
+          : toNum(normalizedItems.reduce((s, it) => s + (parseFloat(it.line_gst) || 0), 0)));
     const legacyDiscount = Math.max(0, toNum(rawDel.discount !== undefined ? rawDel.discount : rawCust.discount));
     const legacyDelivery = Math.max(0, toNum(rawCust.delivery_fee !== undefined ? rawCust.delivery_fee : invoice.customer_delivery_fee));
-    const legacyGrand = rawCust.grand_total !== undefined ? toNum(rawCust.grand_total) : toNum(invoice.customer_grand_total ?? invoice.total);
+    const legacyGrand = rawCust.grand_total !== undefined
+      ? toNum(rawCust.grand_total)
+      : toNum(invoice.customer_grand_total ?? invoice.total);
+    const legacyProductBill = rawCust.product_bill !== undefined
+      ? toNum(rawCust.product_bill)
+      : (invoice.customer_product_bill !== undefined
+          ? toNum(invoice.customer_product_bill)
+          : toNum((legacySubtotal + legacyGst) - legacyDiscount));
     const legacyRound = toNum(rawCust.round_off);
-    const totalWholesale = invoice.internal?.total_wholesale_cost !== undefined
-      ? toNum(invoice.internal.total_wholesale_cost)
+    const totalWholesale = rawInternal.total_wholesale_cost !== undefined
+      ? toNum(rawInternal.total_wholesale_cost)
       : toNum(invoice.wholesaler_subtotal);
-    const grossProfit = invoice.internal?.gross_profit_products !== undefined
-      ? toNum(invoice.internal.gross_profit_products)
+    const grossProfit = rawInternal.gross_profit_products !== undefined
+      ? toNum(rawInternal.gross_profit_products)
       : toNum((legacySubtotal + legacyGst) - totalWholesale);
-    const netProfit = invoice.internal?.final_net_profit !== undefined
-      ? toNum(invoice.internal.final_net_profit)
+    const netProfit = rawInternal.final_net_profit !== undefined
+      ? toNum(rawInternal.final_net_profit)
       : toNum(invoice.net_profit);
-    const netMarginPct = invoice.internal?.final_net_margin_on_wholesale_pct !== undefined
-      ? toNum(invoice.internal.final_net_margin_on_wholesale_pct)
+    const netMarginPct = rawInternal.final_net_margin_on_wholesale_pct !== undefined
+      ? toNum(rawInternal.final_net_margin_on_wholesale_pct)
       : toNum(invoice.profit_margin_percent ?? (totalWholesale > 0 ? (netProfit / totalWholesale) * 100 : 0));
 
     return {
       ...invoice,
+      pricingModel: invoice.pricingModel || 'gst_legacy',
       isHistoricalGst: true,
-      items: rawItems.map(it => ({
-        ...it,
-        name: it?.name || it?.description || 'Component',
-        quantity: parseFloat(it?.quantity ?? it?.qty ?? 1) || 1
-      })),
+      items: normalizedItems,
       delivery: {
+        ...rawDel,
         deliveryService: rawDel.deliveryService || 'Direct Handover / Self Pickup',
         paidDeliveryFee: toNum(rawDel.paidDeliveryFee ?? invoice.porter_fee),
         packagingMisc: toNum(rawDel.packagingMisc),
@@ -1689,27 +2125,32 @@ export function normalizeInvoiceForDisplay(invoice) {
         discount: legacyDiscount
       },
       customer: {
+        ...rawCust,
         subtotal: legacySubtotal,
         total_gst: legacyGst,
         discount: legacyDiscount,
         delivery_fee: legacyDelivery,
         is_free_delivery: rawCust.is_free_delivery !== undefined ? Boolean(rawCust.is_free_delivery) : Boolean(invoice.is_delivery_free),
+        product_bill: legacyProductBill,
         round_off: legacyRound,
         grand_total: legacyGrand
       },
       internal: {
+        ...rawInternal,
         total_wholesale_cost: totalWholesale,
         gross_profit_products: grossProfit,
-        delivery_expense: toNum(invoice.internal?.delivery_expense ?? invoice.porter_fee),
-        delivery_fee_charged: toNum(invoice.internal?.delivery_fee_charged ?? legacyDelivery),
+        delivery_expense: toNum(rawInternal.delivery_expense ?? invoice.porter_fee),
+        delivery_fee_charged: toNum(rawInternal.delivery_fee_charged ?? legacyDelivery),
         final_net_profit: netProfit,
         final_net_margin_on_wholesale_pct: netMarginPct
       },
       metadata: {
+        ...rawMeta,
         customer_name: rawMeta.customer_name || invoice.customer_name || invoice.customerName || 'Customer',
         phone: rawMeta.phone || invoice.customer_phone || invoice.customerPhone || 'N/A',
         delivery_address: rawMeta.delivery_address || invoice.customerAddress || 'N/A',
         order_notes: rawMeta.order_notes || invoice.notes || '',
+        internal_remarks: rawMeta.internal_remarks ?? invoice.internal_remarks ?? invoice.remarks ?? '',
         invoice_no: rawMeta.invoice_no || invoice.invoice_number || invoice.invoiceNumber || 'N/A',
         invoice_date: rawMeta.invoice_date || invoice.invoice_date || invoice.date || getLocalDateString(),
         order_type: rawMeta.order_type || invoice.orderType || 'Component Order',
@@ -1878,20 +2319,23 @@ function renderCustomerTaxInvoice(container, invoice) {
         <tbody>
           ${items.map((item, idx) => {
     const qty = parseFloat(item.quantity) || 1;
+    const excl = parseFloat(item.unit_price_excl_tax) || 0;
+    const normRate = normalizeGstRate(item.gst_rate, 0.18);
     if (isLegacyGst) {
-      const excl = parseFloat(item.unit_price_excl_tax) || 0;
-      const normRate = normalizeGstRate(item.gst_rate, 0.18);
-      const incl = item.unit_price_incl_gst !== undefined ? (parseFloat(item.unit_price_incl_gst) || 0) : excl * (1 + normRate);
-      const lineTotal = item.line_total !== undefined ? (parseFloat(item.line_total) || 0) : incl * qty;
+      const legacyItem = resolveLegacyGstItemDisplay(item);
+      const hasItemDisc = (parseFloat(item.discount) || 0) > 0 || (parseFloat(item.discount_pct) || 0) > 0;
       return `
             <tr style="border-bottom:1px solid #e2e8f0; background:${idx % 2 === 0 ? '#fff' : '#f8fafc'};">
               <td style="padding:8px 6px; text-align:center; color:#64748b;">${idx + 1}</td>
-              <td style="padding:8px 10px; font-weight:600; color:#0f172a;">${escapeHtml(item.name)}</td>
+              <td style="padding:8px 10px; font-weight:600; color:#0f172a;">
+                ${escapeHtml(item.name)}
+                ${hasItemDisc ? `<div style="font-size:10px; font-weight:500; color:#059669;">Legacy item discount applied</div>` : ''}
+              </td>
               <td style="padding:8px 6px; text-align:center; font-weight:700;">${escapeHtml(qty)}</td>
               <td style="padding:8px 8px; text-align:right; font-family:monospace;">₹${excl.toFixed(2)}</td>
               <td style="padding:8px 6px; text-align:center; color:#64748b;">${parseFloat((normRate * 100).toFixed(2))}%</td>
-              <td style="padding:8px 8px; text-align:right; font-family:monospace; color:#334155;">₹${incl.toFixed(2)}</td>
-              <td style="padding:8px 10px; text-align:right; font-family:monospace; font-weight:700; color:#0f172a;">₹${lineTotal.toFixed(2)}</td>
+              <td style="padding:8px 8px; text-align:right; font-family:monospace; color:#334155;">₹${legacyItem.inclUnit.toFixed(2)}</td>
+              <td style="padding:8px 10px; text-align:right; font-family:monospace; font-weight:700; color:#0f172a;">₹${legacyItem.resolvedLineTotal.toFixed(2)}</td>
             </tr>
           `;
     }

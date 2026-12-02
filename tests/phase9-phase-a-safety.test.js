@@ -138,6 +138,9 @@ import { renderPorterBatches, initPorterBatches, openBatchModal } from '../src/p
 import { calculateInvoice, calculateSellingUnitPrice, roundNearestRupee } from '../src/invoiceCalculator.js';
 import { showConfirm } from '../src/utils.js';
 import {
+  renderInvoices,
+  initInvoices,
+  createComponentOrderFromInvoice,
   openInvoiceStudioModal,
   showInvoicePreview,
   generateInvoiceWhatsAppText,
@@ -786,5 +789,520 @@ describe('Phase A — Task A6: Customer 360 Double-Counting Fix', () => {
     const historyHtml = document.getElementById('modal-container').innerHTML;
     expect(historyHtml).toContain('Material / Component Orders (1)');
     expect(historyHtml).toContain('Excludes 2 linked project procurement ticket(s)');
+  });
+});
+
+describe('Phase A Final Fixes — Issues 1–4 Regression Suite', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    resetStores();
+    resetDbStateForTests();
+    setCurrentUser({ id: 1, uid: '1', username: 'admin', name: 'Owner', role: 'admin', status: 'approved' });
+    setupBaseDom();
+    document.body.innerHTML += `
+      <div id="invoice-list-container"></div>
+      <div id="invoice-page-header"></div>
+      <div id="invoice-preview-wrapper" style="display:none;"><div id="invoice-preview-content"></div></div>
+      <button id="btn-export-to-component-order"><span id="btn-export-to-component-order-text"></span></button>
+    `;
+  });
+
+  it('Issue 3: respects explicit ₹0 manual selling price while auto-pricing missing/null/empty overrides and rejecting negatives', async () => {
+    // 1. Explicit ₹0 keeps zero price & negative gross profit even with positive wholesale cost
+    const zeroOverride = calculateInvoice(
+      [{ name: 'Complimentary Sensor', quantity: 2, wholesale_unit_cost: 100, selling_unit_price: 0 }],
+      { deliveryThreshold: 700, customerDeliveryFeeAmount: 50 }
+    );
+    expect(zeroOverride.items[0].selling_unit_price).toBe(0);
+    expect(zeroOverride.items[0].line_total).toBe(0);
+    expect(zeroOverride.items[0].wholesale_total).toBe(200);
+    expect(zeroOverride.items[0].gross_profit).toBe(-200);
+    expect(zeroOverride.customer.grand_total).toBe(0);
+    expect(zeroOverride.internal.final_net_profit).toBe(-200);
+
+    // 2. Missing, null, and empty string selling prices trigger automatic 25% markup
+    const autoCases = calculateInvoice([
+      { name: 'Missing Price', quantity: 1, wholesale_unit_cost: 100 },
+      { name: 'Null Price', quantity: 1, wholesale_unit_cost: 100, selling_unit_price: null },
+      { name: 'Empty String Price', quantity: 1, wholesale_unit_cost: 100, selling_unit_price: '' },
+      { name: 'Positive Manual Price', quantity: 1, wholesale_unit_cost: 100, selling_unit_price: 200 },
+      { name: 'Auto Boundary', quantity: 1, wholesale_unit_cost: 999 }
+    ], { deliveryThreshold: 10000, customerDeliveryFeeAmount: 0 });
+    expect(autoCases.items[0].selling_unit_price).toBe(125);
+    expect(autoCases.items[1].selling_unit_price).toBe(125);
+    expect(autoCases.items[2].selling_unit_price).toBe(125);
+    expect(autoCases.items[3].selling_unit_price).toBe(200);
+    expect(autoCases.items[4].selling_unit_price).toBe(1249);
+
+    // 3. Reject negative manual selling price
+    expect(() => calculateInvoice([
+      { name: 'Negative Override', quantity: 1, wholesale_unit_cost: 100, selling_unit_price: -1 }
+    ])).toThrow(/Invalid selling price/i);
+    expect(() => calculateInvoice([
+      { name: 'Negative Fractional', quantity: 1, wholesale_unit_cost: 100, selling_unit_price: -0.01 }
+    ])).toThrow(/Invalid selling price/i);
+
+    // 4. Studio UI: typing '0' sets explicit ₹0 and persists across save; clearing to '' restores 25% markup
+    await initDB(['invoices', 'materialOrders', 'projectOrders', 'catalog']);
+    await openInvoiceStudioModal({
+      metadata: { customer_name: 'Gift Buyer', invoice_no: 'INV-FREE-1' },
+      items: [{ name: 'Starter Kit', quantity: 1, wholesale_unit_cost: 100 }]
+    });
+    const sellingInput = /** @type {HTMLInputElement} */ (document.querySelector('.item-input-selling[data-idx="0"]'));
+    expect(sellingInput.value).toBe('125');
+
+    // Type '0' explicitly -> must stay 0 (line_total ₹0.00)
+    sellingInput.value = '0';
+    sellingInput.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(document.getElementById('sum-grand-total').textContent).toContain('0.00');
+
+    // Save invoice and verify explicit ₹0 survives display normalization & re-opening
+    document.getElementById('btn-save-invoice').click();
+    await new Promise(r => setTimeout(r, 30));
+    const savedList = await getAll('invoices');
+    expect(savedList).toHaveLength(1);
+    expect(savedList[0].items[0].selling_unit_price).toBe(0);
+    expect(normalizeInvoiceForDisplay(savedList[0]).items[0].selling_unit_price).toBe(0);
+
+    await openInvoiceStudioModal(savedList[0]);
+    const reopenedSelling = /** @type {HTMLInputElement} */ (document.querySelector('.item-input-selling[data-idx="0"]'));
+    expect(reopenedSelling.value).toBe('0');
+
+    // Clearing input back to '' restores 25% auto-markup (125)
+    reopenedSelling.value = '';
+    reopenedSelling.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(document.getElementById('sum-subtotal').textContent).toContain('125.00');
+  });
+
+  it('Issue 4: incorporates positive and negative round-off adjustments accurately into final_net_profit in integer paise', () => {
+    // 1. Positive round-off (+₹0.50): pre-round = 1611.50 -> grand_total = 1612, wholesale = 1299
+    const posRound = calculateInvoice([
+      { name: 'Wire Roll', quantity: 1.5, wholesale_unit_cost: 90, selling_unit_price: 120.33 }, // 180.50
+      { name: 'Resistor Pack', quantity: 3, wholesale_unit_cost: 40 }, // 150.00
+      { name: 'Controller', quantity: 1, wholesale_unit_cost: 1044, selling_unit_price: 1306 } // 1306.00
+    ], {
+      deliveryThreshold: 700,
+      customerDeliveryFeeAmount: 50,
+      paidDeliveryFee: 40,
+      packagingMisc: 10,
+      discount: 25
+    });
+    // subtotal = 180.50 + 150 + 1306 = 1636.50; - discount 25 = 1611.50 -> grand_total 1612, round_off +0.50
+    expect(posRound.customer.round_off).toBe(0.5);
+    expect(posRound.customer.grand_total).toBe(1612);
+    // wholesale = 135 + 120 + 1044 = 1299; gross_profit_products = 1636.50 - 1299 = 337.50
+    // final_net_profit = 337.50 - 25 - 50 + 0 + 0.50 = 263.00 === 1612 - 1299 - 50
+    expect(posRound.internal.final_net_profit).toBe(263);
+
+    // 2. Negative round-off (-₹0.40) with fractional discount + delivery fee charged (< threshold)
+    const negRoundWithDelivery = calculateInvoice([
+      { name: 'Sensor Board', quantity: 2, wholesale_unit_cost: 100 } // auto 125 x 2 = 250; wholesale = 200
+    ], {
+      deliveryThreshold: 700,
+      customerDeliveryFeeAmount: 50,
+      paidDeliveryFee: 35,
+      packagingMisc: 0,
+      discount: 10.6
+    });
+    // product_bill = 250 - 10.60 = 239.40 (< 700 -> +50 delivery) -> pre-round = 289.40 -> grand_total = 289, round_off = -0.40
+    expect(negRoundWithDelivery.customer.product_bill).toBe(239.4);
+    expect(negRoundWithDelivery.customer.delivery_fee).toBe(50);
+    expect(negRoundWithDelivery.customer.round_off).toBe(-0.4);
+    expect(negRoundWithDelivery.customer.grand_total).toBe(289);
+    // gross_profit_products = 50; final_net_profit = 50 - 10.60 - 35 + 50 - 0.40 = 54 === 289 - 200 - 35
+    expect(negRoundWithDelivery.internal.final_net_profit).toBe(54);
+
+    // 3. Fractional discount + negative round-off boundary (-₹0.49)
+    const fractionalFree = calculateInvoice([
+      { name: 'Battery Charger', quantity: 1, wholesale_unit_cost: 500, selling_unit_price: 800 }
+    ], {
+      deliveryThreshold: 700,
+      customerDeliveryFeeAmount: 50,
+      paidDeliveryFee: 45,
+      discount: 45.51
+    });
+    // product_bill = 800 - 45.51 = 754.49 (>= 700 free delivery) -> grand_total = 754, round_off = -0.49
+    expect(fractionalFree.customer.round_off).toBe(-0.49);
+    expect(fractionalFree.customer.grand_total).toBe(754);
+    // final_net_profit = 300 - 45.51 - 45 - 0.49 = 209 === 754 - 500 - 45
+    expect(fractionalFree.internal.final_net_profit).toBe(209);
+  });
+
+  it('Issue 1: preserves historical GST invoices on metadata edits, handles legacy item discounts, aligns Edit/Preview WhatsApp & print, and guards financial conversion', async () => {
+    await initDB(['invoices', 'materialOrders', 'projectOrders', 'catalog']);
+
+    const clipboardCalls = [];
+    const origClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (txt) => { clipboardCalls.push(txt); })
+      }
+    });
+    const origPrint = window.print;
+    window.print = vi.fn();
+
+    try {
+      // Historical GST invoice WITH pre-tax item discount, delivery, round-off, payments & internal remarks
+      const legacyGstRecord = {
+        id: 'inv_hist_disc_1',
+        pricingModel: 'gst_legacy',
+        isHistoricalGst: true,
+        payments: [{ amount: 500, date: '2026-10-10', mode: 'UPI' }],
+        received: 500,
+        items: [
+          {
+            name: 'Motor Driver Module',
+            quantity: 2,
+            wholesale_unit_cost: 200,
+            unit_price_excl_tax: 300,
+            discount: 50, // Pre-tax ₹50 item discount -> net excl = 550 -> incl 649.00
+            gst_rate: 0.18,
+            unit_price_incl_gst: 354,
+            line_total_excl_tax: 550,
+            line_gst: 99,
+            line_total: 649,
+            wholesale_total: 400,
+            gross_profit: 249
+          }
+        ],
+        customer: {
+          subtotal: 550,
+          total_gst: 99,
+          discount: 0,
+          delivery_fee: 49.6,
+          is_free_delivery: false,
+          product_bill: 649,
+          round_off: 0.4,
+          grand_total: 699
+        },
+        internal: {
+          total_wholesale_cost: 400,
+          gross_profit_products: 249,
+          delivery_expense: 40,
+          delivery_fee_charged: 49.6,
+          final_net_profit: 259,
+          final_net_margin_on_wholesale_pct: 64.75
+        },
+        delivery: {
+          deliveryService: 'Porter',
+          paidDeliveryFee: 40,
+          packagingMisc: 0,
+          customerDeliveryFeeAmount: 49.6,
+          deliveryThreshold: 700,
+          discount: 0
+        },
+        metadata: {
+          invoice_no: 'PM-GST-2026-01',
+          customer_name: 'Meera Legacy',
+          phone: '9876543210',
+          delivery_address: 'Sector 22, Chandigarh',
+          order_notes: 'Original note',
+          internal_remarks: 'Advance via UPI',
+          invoice_date: '2026-10-10',
+          order_type: 'Component Order',
+          payment_status: 'Partial'
+        }
+      };
+      await add('invoices', legacyGstRecord);
+
+      expect(isHistoricalGstInvoice(legacyGstRecord)).toBe(true);
+      const norm = normalizeInvoiceForDisplay(legacyGstRecord);
+      expect(norm.pricingModel).toBe('gst_legacy');
+      expect(norm.customer.subtotal).toBe(550);
+      expect(norm.customer.total_gst).toBe(99);
+      expect(norm.customer.delivery_fee).toBe(49.6);
+      expect(norm.customer.round_off).toBe(0.4);
+      expect(norm.customer.grand_total).toBe(699);
+      expect(norm.internal.final_net_profit).toBe(259);
+      expect(norm.items[0].line_total).toBe(649);
+      expect(norm.payments).toEqual([{ amount: 500, date: '2026-10-10', mode: 'UPI' }]);
+
+      // Verify fallback line_total calculation when legacy item discount exists without stored line_total
+      const fallbackDiscountNorm = normalizeInvoiceForDisplay({
+        id: 'inv_hist_no_linetotal',
+        items: [{ name: 'Driver', quantity: 2, unit_price_excl_tax: 300, discount: 50, gst_rate: 0.18 }],
+        customer: { subtotal: 550, total_gst: 99, grand_total: 649 }
+      });
+      expect(fallbackDiscountNorm.items[0].line_total).toBe(649);
+
+      // Verify Preview + Print preserves archived GST figures and legacy item discount indicator
+      showInvoicePreview(legacyGstRecord, 'invoice');
+      const previewHtml = document.getElementById('invoice-preview-content').innerHTML;
+      expect(previewHtml).toContain('ARCHIVED TAX INVOICE');
+      expect(previewHtml).toContain('₹550.00');
+      expect(previewHtml).toContain('₹99.00');
+      expect(previewHtml).toContain('₹649.00');
+      expect(previewHtml).toContain('₹699.00');
+      expect(previewHtml).toContain('Legacy item discount applied');
+
+      document.getElementById('invoice-preview-wrapper').insertAdjacentHTML('afterbegin', '<button id="btn-print-current-view"></button>');
+      document.getElementById('page-content').innerHTML = renderInvoices();
+      await initInvoices();
+      showInvoicePreview(legacyGstRecord, 'invoice');
+      document.getElementById('btn-print-current-view')?.click();
+      expect(window.print).toHaveBeenCalledTimes(1);
+      window.dispatchEvent(new Event('afterprint'));
+
+      // Open Edit Modal and make METADATA-ONLY changes (notes, payment status, internal remarks)
+      await openInvoiceStudioModal(legacyGstRecord);
+      expect(document.getElementById('sum-subtotal').textContent).toContain('550.00');
+      expect(document.getElementById('sum-archived-gst').textContent).toContain('99.00');
+      expect(document.getElementById('sum-grand-total').textContent).toContain('699.00');
+      expect(document.getElementById('profit-net').textContent).toContain('259.00');
+
+      const paymentSelect = /** @type {HTMLSelectElement} */ (document.getElementById('inv-payment-status'));
+      const notesInput = /** @type {HTMLTextAreaElement} */ (document.getElementById('inv-notes'));
+      const remarksInput = /** @type {HTMLTextAreaElement} */ (document.getElementById('inv-internal-remarks'));
+      paymentSelect.value = 'Paid';
+      notesInput.value = 'Balance settled by cash';
+      remarksInput.value = 'Verified settlement #99';
+
+      // Edit-modal WhatsApp must match Preview-modal WhatsApp for updated metadata + preserved GST figures
+      document.getElementById('btn-inv-copy-whatsapp').click();
+      await new Promise(r => setTimeout(r, 15));
+      const editModalWa = clipboardCalls[clipboardCalls.length - 1];
+      const previewWaWithUpdatedMeta = generateInvoiceWhatsAppText({
+        ...legacyGstRecord,
+        metadata: {
+          ...legacyGstRecord.metadata,
+          payment_status: 'Paid',
+          order_notes: 'Balance settled by cash',
+          internal_remarks: 'Verified settlement #99'
+        }
+      });
+      expect(editModalWa).toBe(previewWaWithUpdatedMeta);
+      expect(editModalWa).toContain('Subtotal (Taxable): ₹550.00');
+      expect(editModalWa).toContain('Total GST (Archived): ₹99.00');
+      expect(editModalWa).toContain('*GRAND TOTAL: ₹699.00*');
+
+      // Save metadata-only edits -> NO conversion prompt, preserves gst_legacy & all original financial fields!
+      document.getElementById('btn-save-invoice').click();
+      await new Promise(r => setTimeout(r, 30));
+      expect(document.getElementById('submodal-overlay')).toBeNull();
+
+      const afterMetaSave = await getById('invoices', 'inv_hist_disc_1');
+      expect(afterMetaSave.pricingModel).toBe('gst_legacy');
+      expect(afterMetaSave.isHistoricalGst).toBe(true);
+      expect(afterMetaSave.customer).toEqual(legacyGstRecord.customer);
+      expect(afterMetaSave.internal).toEqual(legacyGstRecord.internal);
+      expect(afterMetaSave.items).toEqual(legacyGstRecord.items);
+      expect(afterMetaSave.payments).toEqual(legacyGstRecord.payments);
+      expect(afterMetaSave.received).toBe(500);
+      expect(afterMetaSave.metadata.payment_status).toBe('Paid');
+      expect(afterMetaSave.metadata.order_notes).toBe('Balance settled by cash');
+      expect(afterMetaSave.metadata.internal_remarks).toBe('Verified settlement #99');
+
+      // Now open again and edit FINANCIAL value (bump qty 2 -> 3): must show conversion confirmation
+      await openInvoiceStudioModal(afterMetaSave);
+      document.querySelector('.btn-qty-inc[data-idx="0"]').click();
+      expect(document.getElementById('sum-archived-gst-row').style.display).toBe('none');
+
+      // Click Save -> conversion dialog appears -> CANCEL it -> original GST record MUST remain untouched!
+      document.getElementById('btn-save-invoice').click();
+      await new Promise(r => setTimeout(r, 20));
+      const convModal = document.getElementById('submodal-overlay');
+      expect(convModal).not.toBeNull();
+      expect(convModal.textContent).toContain('Convert Historical GST Invoice');
+      expect(convModal.textContent).toContain('gst_legacy');
+      expect(convModal.textContent).toContain('no_gst_v2');
+
+      /** @type {HTMLElement} */ (convModal.querySelector('#confirm-cancel')).click();
+      await new Promise(r => setTimeout(r, 20));
+      expect(document.getElementById('submodal-overlay')).toBeNull();
+
+      const afterCancel = await getById('invoices', 'inv_hist_disc_1');
+      expect(afterCancel.pricingModel).toBe('gst_legacy');
+      expect(afterCancel.customer.total_gst).toBe(99);
+      expect(afterCancel.customer.grand_total).toBe(699);
+      expect(afterCancel.items[0].quantity).toBe(2);
+
+      // Now Save again and CONFIRM conversion -> updates cleanly to no_gst_v2 with legacy discount honored (3*354 - 59 = 1003)
+      document.getElementById('btn-save-invoice').click();
+      await new Promise(r => setTimeout(r, 20));
+      const convModal2 = document.getElementById('submodal-overlay');
+      expect(convModal2).not.toBeNull();
+      /** @type {HTMLElement} */ (convModal2.querySelector('#confirm-ok')).click();
+      await new Promise(r => setTimeout(r, 30));
+
+      const afterConfirm = await getById('invoices', 'inv_hist_disc_1');
+      expect(afterConfirm.pricingModel).toBe('no_gst_v2');
+      expect(afterConfirm.isHistoricalGst).toBe(false);
+      expect('total_gst' in afterConfirm.customer).toBe(false);
+      expect(afterConfirm.items[0].quantity).toBe(3);
+      expect(afterConfirm.items[0].discount).toBe(59);
+      expect(afterConfirm.items[0].line_total).toBe(1003);
+    } finally {
+      window.print = origPrint;
+      if (origClipboard !== undefined) {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: origClipboard });
+      }
+    }
+  });
+
+  it('Issue 2: hardens Component Order push (Customer Invoice note, in-flight lock, error visibility, non-negative balance & payment history)', async () => {
+    await initDB(['invoices', 'materialOrders', 'projectOrders', 'catalog']);
+
+    // Verify no stale "From Tax Invoice" wording remains in src/pages/invoices.js
+    const invoicesSource = fs.readFileSync(path.resolve('src/pages/invoices.js'), 'utf8');
+    expect(invoicesSource).not.toContain('From Tax Invoice');
+
+    // 1. Studio Modal Push: repeated clicks while deferred + note uses "From Customer Invoice"
+    await openInvoiceStudioModal({
+      metadata: { customer_name: 'Push Buyer', invoice_no: 'INV-PUSH-01', payment_status: 'Pending' },
+      items: [{ name: 'OLED Display', quantity: 2, wholesale_unit_cost: 160, selling_unit_price: 250 }]
+    });
+
+    const origCloudSave = firebaseModule.cloudSave.getMockImplementation();
+    let releaseDeferredSave = null;
+    let deferredMode = true;
+    firebaseModule.cloudSave.mockImplementation(async (storeName, data) => {
+      if (storeName === 'materialOrders' && deferredMode) {
+        await new Promise((resolve) => { releaseDeferredSave = resolve; });
+      }
+      return origCloudSave ? origCloudSave(storeName, data) : data;
+    });
+
+    try {
+      const modalPushBtn = /** @type {HTMLButtonElement} */ (document.getElementById('btn-modal-push-to-order'));
+      modalPushBtn.click();
+      await new Promise(r => setTimeout(r, 10));
+      expect(modalPushBtn.disabled).toBe(true);
+
+      // Repeated clicks while in-flight must be ignored
+      modalPushBtn.click();
+      modalPushBtn.click();
+      await new Promise(r => setTimeout(r, 10));
+
+      deferredMode = false;
+      releaseDeferredSave?.();
+      await new Promise(r => setTimeout(r, 30));
+
+      expect(modalPushBtn.disabled).toBe(false);
+      const createdOrders = await getAll('materialOrders');
+      expect(createdOrders).toHaveLength(1);
+      expect(createdOrders[0].notes).toBe('From Customer Invoice INV-PUSH-01');
+      expect(createdOrders[0].totalPrice).toBe(550); // 2*250 + 50 delivery (< 700)
+      expect(createdOrders[0].balance).toBe(550);
+
+      // 2. Permanent cloud error during push surfaces toast AND restores button in finally
+      firebaseModule.cloudSave.mockImplementationOnce(async () => {
+        const permErr = new Error('PERMISSION_DENIED: write denied');
+        /** @type {any} */ (permErr).code = 'PERMISSION_DENIED';
+        throw permErr;
+      });
+      modalPushBtn.click();
+      await new Promise(r => setTimeout(r, 30));
+      expect(modalPushBtn.disabled).toBe(false);
+      expect(document.getElementById('toast-container').textContent).toMatch(/Error pushing to Component Order/i);
+
+      // 3. Excessive prior payments & payment history preserved + balance clamped >= 0 (never negative)
+      const orderWithExcessPayment = await add('materialOrders', {
+        id: 'mat_overpaid_1',
+        displayId: 77,
+        customerName: 'Overpaid Buyer',
+        materialItem: 'Old Item (1)',
+        totalPrice: 2000,
+        received: 1500,
+        balance: 500,
+        payments: [{ amount: 1500, mode: 'UPI', date: '2026-11-15' }],
+        paymentHistory: [{ id: 'p1', amount: 1500 }]
+      });
+      const smallerInvoice = {
+        id: 'inv_sync_clamp_1',
+        mappedComponentOrderId: orderWithExcessPayment,
+        items: [{ name: 'Updated Sensor', quantity: 2, selling_unit_price: 500, wholesale_unit_cost: 350 }],
+        customer: { grand_total: 1000 },
+        internal: { total_wholesale_cost: 700, final_net_profit: 300 },
+        metadata: {
+          invoice_no: 'INV-CLAMP-01',
+          customer_name: 'Overpaid Buyer',
+          phone: '9876500000',
+          payment_status: 'Pending',
+          component_order_id: orderWithExcessPayment
+        }
+      };
+      await add('invoices', smallerInvoice);
+
+      // Auto-confirm showConfirm dialog triggered by createComponentOrderFromInvoice
+      const pushPromise = createComponentOrderFromInvoice(smallerInvoice, { triggerBtn: modalPushBtn });
+      await new Promise(r => setTimeout(r, 15));
+      const confirmBtn = /** @type {HTMLElement | null} */ (document.querySelector('#submodal-overlay #confirm-ok') || document.getElementById('confirm-ok'));
+      confirmBtn?.click();
+      await pushPromise;
+
+      const syncedOrder = await getById('materialOrders', orderWithExcessPayment);
+      expect(syncedOrder.totalPrice).toBe(1000);
+      expect(syncedOrder.received).toBe(1500);
+      expect(syncedOrder.balance).toBe(0);
+      expect(syncedOrder.payments).toEqual([{ amount: 1500, mode: 'UPI', date: '2026-11-15' }]);
+      expect(syncedOrder.paymentHistory).toEqual([{ id: 'p1', amount: 1500 }]);
+      expect(modalPushBtn.disabled).toBe(false);
+
+      // Also verify modal Sync to Order #77 preserves excessive received & clamps balance = 0
+      await openInvoiceStudioModal({
+        ...smallerInvoice,
+        items: [{ name: 'Updated Sensor', quantity: 2, selling_unit_price: 450, wholesale_unit_cost: 300 }] // 900 < 1500
+      });
+      const pushExistingBtn = /** @type {HTMLButtonElement} */ (document.getElementById('btn-modal-push-to-order'));
+      pushExistingBtn.click();
+      await new Promise(r => setTimeout(r, 30));
+
+      const syncedViaModal = await getById('materialOrders', orderWithExcessPayment);
+      expect(syncedViaModal.totalPrice).toBe(900);
+      expect(syncedViaModal.received).toBe(1500);
+      expect(syncedViaModal.balance).toBe(0);
+      expect(syncedViaModal.payments).toEqual([{ amount: 1500, mode: 'UPI', date: '2026-11-15' }]);
+      expect(syncedViaModal.paymentHistory).toEqual([{ id: 'p1', amount: 1500 }]);
+
+      // 4. createComponentOrderFromInvoice concurrent lock + button disable + error handling
+      const previewBtn = /** @type {HTMLButtonElement} */ (document.getElementById('btn-export-to-component-order'));
+      let releasePreviewSave = null;
+      let holdPreview = true;
+      firebaseModule.cloudSave.mockImplementation(async (storeName, data) => {
+        if (storeName === 'materialOrders' && holdPreview) {
+          await new Promise((resolve) => { releasePreviewSave = resolve; });
+        }
+        return origCloudSave ? origCloudSave(storeName, data) : data;
+      });
+      const countBeforeConcurrent = (await getAll('materialOrders')).length;
+      const firstCall = createComponentOrderFromInvoice({
+        id: 'inv_concurrent_1',
+        items: [{ name: 'Nano', quantity: 1 }],
+        customer: { grand_total: 300 },
+        metadata: { invoice_no: 'INV-CONC-1', customer_name: 'Concurrent User' }
+      }, { triggerBtn: previewBtn });
+      await new Promise(r => setTimeout(r, 10));
+      expect(previewBtn.disabled).toBe(true);
+      const duplicateCall = await createComponentOrderFromInvoice({
+        id: 'inv_concurrent_1',
+        items: [{ name: 'Nano', quantity: 1 }],
+        customer: { grand_total: 300 },
+        metadata: { invoice_no: 'INV-CONC-1', customer_name: 'Concurrent User' }
+      }, { triggerBtn: previewBtn });
+      expect(duplicateCall).toBeNull();
+      holdPreview = false;
+      releasePreviewSave?.();
+      await firstCall;
+      expect(previewBtn.disabled).toBe(false);
+      expect((await getAll('materialOrders')).length).toBe(countBeforeConcurrent + 1);
+
+      firebaseModule.cloudSave.mockImplementationOnce(async () => {
+        const permErr = new Error('PERMISSION_DENIED: order create denied');
+        /** @type {any} */ (permErr).code = 'PERMISSION_DENIED';
+        throw permErr;
+      });
+      const errRes = await createComponentOrderFromInvoice({
+        id: 'inv_err_push_1',
+        items: [{ name: 'Nano', quantity: 1 }],
+        customer: { grand_total: 300 },
+        metadata: { invoice_no: 'INV-ERR-1', customer_name: 'Err User' }
+      }, { triggerBtn: previewBtn });
+      expect(errRes).toBeNull();
+      expect(previewBtn.disabled).toBe(false);
+      expect(document.getElementById('toast-container').textContent).toMatch(/Error pushing invoice to Component Order/i);
+    } finally {
+      firebaseModule.cloudSave.mockImplementation(origCloudSave);
+    }
   });
 });

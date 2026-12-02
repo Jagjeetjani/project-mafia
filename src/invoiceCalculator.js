@@ -8,8 +8,9 @@
  *   3. Subtotal = SUM(Line Totals)
  *   4. Order Discount = MIN(Subtotal, configured discount) (never produces negative payable total)
  *   5. Delivery Rule: If (Subtotal − Order Discount) > 0 and < Threshold (default ₹700), add Delivery Fee (default ₹50)
- *   6. Grand Total = ROUND(Subtotal − Order Discount + Delivery Fee) to nearest whole rupee
+ *   6. Grand Total = ROUND(Subtotal − Order Discount + Delivery Fee) to nearest whole rupee (with Round Off)
  *   7. Gross Profit (Products) = Subtotal − Total Wholesale Cost (Selling Revenue − Wholesale Cost)
+ *   8. Final Net Profit = Gross Profit − Order Discount − Logistics Expense + Delivery Fee Charged + Round Off
  */
 
 import { getLocalDateString, round2 } from './utils.js';
@@ -89,12 +90,13 @@ export function normalizeGstRate(rawRate, fallback = 0.18) {
 /**
  * Resolve and strictly validate invoice line item quantities, wholesale costs, and manual rates.
  * Rejects invalid negative/NaN wholesale costs, manual prices, and quantities <= 0 or NaN.
+ * Distinguishes between an omitted/null/empty manual selling price and an explicit ₹0 override.
  * @param {Array<Record<string, any>>} items
- * @returns {Array<{ item: Record<string, any>, name: string, qty: number, wholesaleUnitCost: number, manualSellingPrice: number, flatDisc: number, pctDisc: number }>}
+ * @returns {Array<{ item: Record<string, any>, name: string, qty: number, wholesaleUnitCost: number, manualSellingPrice: number, hasManualSellingPrice: boolean, flatDisc: number, pctDisc: number }>}
  */
 export function validateInvoiceItems(items = []) {
   const safeItems = Array.isArray(items) ? items : [];
-  /** @type {Array<{ item: Record<string, any>, name: string, qty: number, wholesaleUnitCost: number, manualSellingPrice: number, flatDisc: number, pctDisc: number }>} */
+  /** @type {Array<{ item: Record<string, any>, name: string, qty: number, wholesaleUnitCost: number, manualSellingPrice: number, hasManualSellingPrice: boolean, flatDisc: number, pctDisc: number }>} */
   const validated = [];
 
   for (const rawItem of safeItems) {
@@ -128,11 +130,13 @@ export function validateInvoiceItems(items = []) {
           ? item.unit_price
           : (item.unit_price_excl_tax !== undefined ? item.unit_price_excl_tax : item.unitPriceExclTax));
     let manualSellingPrice = 0;
+    let hasManualSellingPrice = false;
     if (rawManualVal !== undefined && rawManualVal !== null && String(rawManualVal).trim() !== '') {
       const parsedManual = Number(rawManualVal);
       if (!Number.isFinite(parsedManual) || parsedManual < 0) {
         throw new Error(`Invalid selling price for "${name}": must be 0 or greater`);
       }
+      hasManualSellingPrice = true;
       manualSellingPrice = parsedManual > 0 ? fromPaise(toPaise(parsedManual)) : 0;
     }
 
@@ -141,7 +145,7 @@ export function validateInvoiceItems(items = []) {
     const flatDisc = Number.isFinite(parsedFlatDisc) && parsedFlatDisc > 0 ? fromPaise(toPaise(parsedFlatDisc)) : 0;
     const pctDisc = Number.isFinite(parsedPctDisc) ? Math.max(0, Math.min(100, parsedPctDisc)) : 0;
 
-    validated.push({ item, name, qty, wholesaleUnitCost, manualSellingPrice, flatDisc, pctDisc });
+    validated.push({ item, name, qty, wholesaleUnitCost, manualSellingPrice, hasManualSellingPrice, flatDisc, pctDisc });
   }
 
   return validated;
@@ -175,10 +179,10 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
   const calculatedItems = [];
 
   for (const entry of validatedItems) {
-    const { item, name, qty, wholesaleUnitCost, manualSellingPrice, flatDisc, pctDisc } = entry;
+    const { item, name, qty, wholesaleUnitCost, manualSellingPrice, hasManualSellingPrice, flatDisc, pctDisc } = entry;
 
-    // 1. Resolve selling unit price: manual override (unless autoPrice requested) OR 25% markup rounded to whole rupee
-    const sellingUnitPrice = (!item.autoPrice && manualSellingPrice > 0)
+    // 1. Resolve selling unit price: manual override (including explicit ₹0, unless autoPrice requested) OR 25% markup rounded to whole rupee
+    const sellingUnitPrice = (!item.autoPrice && hasManualSellingPrice)
       ? manualSellingPrice
       : calculateSellingUnitPrice(wholesaleUnitCost);
 
@@ -240,22 +244,27 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
   const deliveryFeeCharged = fromPaise(deliveryFeePaise);
 
   const preRoundTotalPaise = productBillPaise + deliveryFeePaise;
-  const preRoundTotal = fromPaise(preRoundTotalPaise);
-  const grandTotal = roundNearestRupee(preRoundTotal);
-  const roundOff = fromPaise(toPaise(grandTotal) - preRoundTotalPaise);
+  // Half-up nearest whole rupee directly in integer paise (avoids float intermediate rounding / double rounding)
+  const grandTotal = preRoundTotalPaise > 0
+    ? Math.floor((preRoundTotalPaise + 50) / 100)
+    : 0;
+  const grandTotalPaise = grandTotal * 100;
+  const roundOffPaise = grandTotalPaise - preRoundTotalPaise;
+  const roundOff = fromPaise(roundOffPaise);
 
   const totalWholesaleCost = fromPaise(totalWholesalePaise);
   const grossProfitFromProducts = fromPaise(totalGrossProfitPaise);
   const deliveryExpensePaise = toPaise(delivery.paidDeliveryFee) + toPaise(delivery.packagingMisc);
   const deliveryExpense = fromPaise(deliveryExpensePaise);
-  const finalNetProfitPaise = totalGrossProfitPaise - appliedDiscountPaise - deliveryExpensePaise + deliveryFeePaise;
+  // Reflect customer round_off adjustment so final_net_profit reconciles exactly with grand_total - wholesale - expenses
+  const finalNetProfitPaise =
+    totalGrossProfitPaise - appliedDiscountPaise - deliveryExpensePaise + deliveryFeePaise + roundOffPaise;
   const finalNetProfit = fromPaise(finalNetProfitPaise);
 
   const finalNetMarginOnWholesalePct = totalWholesalePaise > 0
     ? round2((finalNetProfitPaise / totalWholesalePaise) * 100)
     : 0;
 
-  const grandTotalPaise = toPaise(grandTotal);
   const finalNetMarginOnRevenuePct = grandTotalPaise > 0
     ? round2((finalNetProfitPaise / grandTotalPaise) * 100)
     : 0;
