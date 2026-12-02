@@ -25,6 +25,54 @@ vi.mock('firebase/database', () => ({
   goOnline: vi.fn()
 }));
 
+const appCheckMocks = vi.hoisted(() => ({
+  initCalls: [],
+  tokenValue: 'mock-appcheck-jwt'
+}));
+
+vi.mock('firebase/app-check', () => ({
+  ReCaptchaV3Provider: vi.fn(function MockReCaptchaV3Provider(siteKey) {
+    this.siteKey = siteKey;
+  }),
+  initializeAppCheck: vi.fn((_app, opts) => {
+    appCheckMocks.initCalls.push(opts?.provider?.siteKey || null);
+    return { app: _app, provider: opts?.provider };
+  }),
+  getToken: vi.fn(async () => ({ token: appCheckMocks.tokenValue }))
+}));
+
+const authMocks = vi.hoisted(() => ({
+  popupImpl: vi.fn(),
+  redirectImpl: vi.fn(),
+  getRedirectResultImpl: vi.fn(),
+  providerSettings: []
+}));
+
+vi.mock('firebase/auth', () => ({
+  getAuth: vi.fn(() => ({ currentUser: null })),
+  setPersistence: vi.fn(async () => {}),
+  browserLocalPersistence: { type: 'LOCAL' },
+  GoogleAuthProvider: vi.fn(function MockGoogleAuthProvider() {
+    this.providerId = 'google.com';
+    this.scopes = [];
+    this.addScope = (s) => this.scopes.push(s);
+    this.setCustomParameters = (p) => {
+      authMocks.providerSettings.push(p);
+    };
+  }),
+  createUserWithEmailAndPassword: vi.fn(),
+  signInWithEmailAndPassword: vi.fn(),
+  signInWithPopup: vi.fn((...args) => authMocks.popupImpl(...args)),
+  signInWithRedirect: vi.fn((...args) => authMocks.redirectImpl(...args)),
+  getRedirectResult: vi.fn((...args) => authMocks.getRedirectResultImpl(...args)),
+  signOut: vi.fn(async () => {}),
+  sendEmailVerification: vi.fn(async () => {}),
+  sendPasswordResetEmail: vi.fn(async () => {}),
+  onAuthStateChanged: vi.fn(() => () => {}),
+  updateProfile: vi.fn(async () => {}),
+  deleteUser: vi.fn(async () => {})
+}));
+
 import {
   goOffline,
   goOnline
@@ -32,6 +80,12 @@ import {
 import {
   withCloudTimeout,
   initFirebase,
+  initFirebaseAppCheck,
+  getAppCheckStatus,
+  getAppCheckTokenHeader,
+  resolveUsernameEmailViaBackend,
+  firebaseSignInWithGoogle,
+  firebaseConsumeRedirectResult,
   cloudSave,
   cloudDelete,
   cloudBulkSave,
@@ -55,6 +109,9 @@ describe('Phase 5 (PRA-CRIT-02) — Firebase Timeout & Offline Fast-Reject Guard
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    appCheckMocks.initCalls = [];
     Object.defineProperty(globalThis.navigator, 'onLine', { configurable: true, value: true });
   });
 
@@ -117,5 +174,87 @@ describe('Phase 5 (PRA-CRIT-02) — Firebase Timeout & Offline Fast-Reject Guard
     expect(localStorage.getItem('firebase:previous_websocket_failure')).toBeNull();
     expect(goOffline).toHaveBeenCalled();
     expect(goOnline).toHaveBeenCalled();
+  });
+
+  it('safely skips App Check when VITE_RECAPTCHA_SITE_KEY is absent or placeholder and attaches X-Firebase-AppCheck when configured', async () => {
+    vi.stubEnv('VITE_RECAPTCHA_SITE_KEY', '');
+    resetFirebaseStateForTests();
+    initFirebase();
+    expect(initFirebaseAppCheck()).toBeNull();
+    expect(getAppCheckStatus()).toMatchObject({ configured: false, initialized: false, provider: 'recaptcha-v3' });
+    expect(await getAppCheckTokenHeader()).toEqual({});
+
+    vi.stubEnv('VITE_RECAPTCHA_SITE_KEY', 'your_site_key_here');
+    expect(initFirebaseAppCheck()).toBeNull();
+    expect(appCheckMocks.initCalls).toHaveLength(0);
+
+    vi.stubEnv('VITE_RECAPTCHA_SITE_KEY', '6LcValidPublicSiteKey123456');
+    vi.stubEnv('VITE_USERNAME_LOOKUP_URL', 'https://asia-southeast1-project-mafia-d940c.cloudfunctions.net/resolveUsernameForAuth');
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ email: 'rahul@mafia.test' })
+    }));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const ac = initFirebaseAppCheck();
+    expect(ac).toBeTruthy();
+    expect(appCheckMocks.initCalls).toEqual(['6LcValidPublicSiteKey123456']);
+    expect(getAppCheckStatus()).toMatchObject({ configured: true, initialized: true, provider: 'recaptcha-v3' });
+
+    const resolved = await resolveUsernameEmailViaBackend('rahul');
+    expect(resolved).toEqual({ configured: true, email: 'rahul@mafia.test' });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://asia-southeast1-project-mafia-d940c.cloudfunctions.net/resolveUsernameForAuth',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          'Content-Type': 'application/json',
+          'X-Firebase-AppCheck': 'mock-appcheck-jwt'
+        })
+      })
+    );
+  });
+
+  it('supports GoogleAuthProvider popup auth, user cancellation without redirect, popup-blocked redirect fallback, and redirect result consumption', async () => {
+    resetFirebaseStateForTests();
+    sessionStorage.clear();
+    authMocks.popupImpl.mockReset();
+    authMocks.redirectImpl.mockReset();
+    authMocks.getRedirectResultImpl.mockReset();
+    authMocks.providerSettings = [];
+
+    // 1. Popup succeeds
+    const gUser = { uid: 'uid_google_1', email: 'g1@gmail.com', emailVerified: true };
+    authMocks.popupImpl.mockResolvedValueOnce({ user: gUser });
+    const ok = await firebaseSignInWithGoogle();
+    expect(ok).toEqual({ user: gUser, redirected: false });
+    expect(authMocks.providerSettings).toContainEqual({ prompt: 'select_account' });
+
+    // 2. Popup closed by user does NOT fall back to redirect
+    const cancelErr = Object.assign(new Error('Closed by user'), { code: 'auth/popup-closed-by-user' });
+    authMocks.popupImpl.mockRejectedValueOnce(cancelErr);
+    await expect(firebaseSignInWithGoogle()).rejects.toMatchObject({ code: 'auth/popup-closed-by-user' });
+    expect(authMocks.redirectImpl).not.toHaveBeenCalled();
+
+    // 3. Popup blocked falls back cleanly to signInWithRedirect and marks session flag
+    const blockedErr = Object.assign(new Error('Popup blocked'), { code: 'auth/popup-blocked' });
+    authMocks.popupImpl.mockRejectedValueOnce(blockedErr);
+    authMocks.redirectImpl.mockResolvedValueOnce(undefined);
+    const redirected = await firebaseSignInWithGoogle();
+    expect(redirected).toEqual({ user: null, redirected: true });
+    expect(authMocks.redirectImpl).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem('pm_google_redirect_pending')).toBe('1');
+
+    // 4. Startup redirect result consumes user cleanly and clears pending flag
+    authMocks.getRedirectResultImpl.mockResolvedValueOnce({ user: gUser });
+    const consumed = await firebaseConsumeRedirectResult();
+    expect(consumed).toEqual({ user: gUser, error: null, hadPendingRedirect: true });
+    expect(sessionStorage.getItem('pm_google_redirect_pending')).toBeNull();
+
+    // 5. Startup redirect error (e.g. account conflict) is returned without throwing crash
+    const conflictErr = Object.assign(new Error('Account exists'), { code: 'auth/account-exists-with-different-credential' });
+    authMocks.getRedirectResultImpl.mockRejectedValueOnce(conflictErr);
+    const consumedErr = await firebaseConsumeRedirectResult();
+    expect(consumedErr.user).toBeNull();
+    expect(consumedErr.error?.code).toBe('auth/account-exists-with-different-credential');
   });
 });

@@ -15,6 +15,10 @@ dist-ssr
 .env.*
 !.env.example
 .firebase/
+database-debug.log
+*firebase-adminsdk*.json
+*service-account*.json
+serviceAccountKey*.json
 
 # Editor directories and files
 .vscode/*

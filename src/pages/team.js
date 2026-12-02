@@ -14,7 +14,8 @@ import {
   rejectAccount,
   disableAccount,
   reactivateAccount,
-  changeAccountRole
+  changeAccountRole,
+  stripLegacyTeamCredentials
 } from '../auth.js';
 import {
   showToast,
@@ -276,6 +277,16 @@ function renderRoleBadgeHtml(role) {
   return '<span style="color:var(--text-tertiary); font-size:0.8rem;">Unassigned</span>';
 }
 
+function renderEmailVerificationBadge(acc) {
+  if (acc?.emailVerified !== true) {
+    return '<span class="badge badge-warning" style="font-size:0.7rem; margin-left:6px; background:#f59e0b22; color:#b45309; border:1px solid #f59e0b55;">Unverified Email</span>';
+  }
+  if (acc?.authProvider === 'google.com') {
+    return '<span class="badge badge-info" style="font-size:0.7rem; margin-left:6px;">Google Verified</span>';
+  }
+  return '<span class="badge badge-success" style="font-size:0.7rem; margin-left:6px;">Email Verified</span>';
+}
+
 function renderAccountRequestsTable() {
   const tbody = document.getElementById('account-requests-tbody');
   if (!tbody) return;
@@ -321,7 +332,10 @@ function renderAccountRequestsTable() {
           ${isSelf ? '<span class="badge badge-muted" style="margin-left:6px; font-size:0.7rem;">You</span>' : ''}
         </td>
         <td><code>@${escapeHtml(acc.username || '—')}</code></td>
-        <td>${escapeHtml(acc.email || '—')}</td>
+        <td>
+          <span>${escapeHtml(acc.email || '—')}</span>
+          ${renderEmailVerificationBadge(acc)}
+        </td>
         <td>${renderStatusBadgeHtml(acc.status)}</td>
         <td>${renderRoleBadgeHtml(acc.role)}</td>
         <td style="font-size:0.8rem; color:var(--text-tertiary);">${escapeHtml(formatAuditTime(acc.updatedAt || acc.requestedAt || ''))}</td>
@@ -485,6 +499,8 @@ function openAccountDecisionModal(action, account) {
 
   const unlinkedLegacyMembers = membersList.filter(m => !m.authUid);
   const currentRole = account.role === 'admin' ? 'admin' : 'worker';
+  const isVerifiedAccount = account.emailVerified === true;
+  const requireIdentityConfirmation = ['approve', 'reactivate'].includes(action) && !isVerifiedAccount;
 
   container.innerHTML = `
     <div class="modal-header">
@@ -493,9 +509,12 @@ function openAccountDecisionModal(action, account) {
     </div>
     <form id="acct-decision-form">
       <div class="modal-body">
-        <p style="color:var(--text-secondary); margin-bottom:14px;">
-          User: <strong>${escapeHtml(account.fullName || account.username)}</strong>
-          (<code>@${escapeHtml(account.username || '—')}</code> • ${escapeHtml(account.email || '—')})
+        <p style="color:var(--text-secondary); margin-bottom:8px;">
+          Verified Email: <strong>${escapeHtml(account.email || '—')}</strong> ${renderEmailVerificationBadge(account)}<br/>
+          Applicant Display Name: <strong>${escapeHtml(account.fullName || account.username)}</strong> (<code>@${escapeHtml(account.username || '—')}</code>)
+        </p>
+        <p style="font-size:0.78rem; color:var(--text-tertiary); margin-bottom:14px;">
+          Full Name and @username are self-chosen by the applicant. Always rely on the email address above to confirm identity.
         </p>
 
         ${isRoleModal ? `
@@ -519,6 +538,17 @@ function openAccountDecisionModal(action, account) {
             <div class="form-group">
               <label class="form-label">Specialty / Department</label>
               <input class="form-input" type="text" name="specialty" placeholder="e.g. Hardware & IoT, Reports & Creative" />
+            </div>
+          ` : ''}
+          ${requireIdentityConfirmation ? `
+            <div class="form-group" style="padding:10px 12px; border-radius:8px; background:#f59e0b18; border:1px solid #f59e0b55;">
+              <label style="display:flex; gap:8px; align-items:flex-start; cursor:pointer; font-size:0.85rem; color:var(--text-primary);">
+                <input type="checkbox" id="chk-confirm-email-identity" name="confirmEmailIdentity" required style="margin-top:3px;" />
+                <span>
+                  <strong>Unverified email warning:</strong> This applicant has not verified ownership of <code>${escapeHtml(account.email || '—')}</code> yet.
+                  Check this box only after confirming their identity out-of-band.
+                </span>
+              </label>
             </div>
           ` : ''}
         ` : ''}
@@ -548,6 +578,11 @@ function openAccountDecisionModal(action, account) {
   document.getElementById('acct-decision-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const form = /** @type {HTMLFormElement} */ (e.target);
+    const confirmIdentityEl = /** @type {HTMLInputElement|null} */ (document.getElementById('chk-confirm-email-identity'));
+    if (confirmIdentityEl && !confirmIdentityEl.checked) {
+      showToast('Please confirm you verified the unverified applicant email out-of-band.', 'error');
+      return;
+    }
     const submitBtn = /** @type {HTMLButtonElement|null} */ (document.getElementById('acct-decision-submit'));
     if (submitBtn) submitBtn.disabled = true;
 
@@ -656,16 +691,14 @@ function openStaffProfileModal(member) {
   document.getElementById('member-profile-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const form = /** @type {HTMLFormElement} */ (e.target);
-    const updatedMember = {
+    const updatedMember = stripLegacyTeamCredentials({
       ...member,
       name: (/** @type {HTMLInputElement} */ (form.elements.namedItem('name')).value || '').trim(),
       specialty: (/** @type {HTMLInputElement} */ (form.elements.namedItem('specialty')).value || '').trim(),
       avatarColor: (/** @type {HTMLInputElement} */ (form.elements.namedItem('avatarColor'))?.value) || member.avatarColor || '#3b82f6',
       active: Boolean((/** @type {HTMLInputElement} */ (form.elements.namedItem('active')))?.checked),
       updatedAt: new Date().toISOString()
-    };
-    delete updatedMember.pin;
-    delete updatedMember.pinHash;
+    });
 
     await update('teamMembers', updatedMember);
     showToast('Staff profile updated!', 'success');

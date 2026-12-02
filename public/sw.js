@@ -17,6 +17,8 @@ function isBypassHost(hostname) {
   return (
     hostname.includes('firebaseio.com') ||
     hostname.includes('firebasedatabase.app') ||
+    hostname.endsWith('firebaseapp.com') ||
+    hostname === 'accounts.google.com' ||
     hostname.includes('identitytoolkit.googleapis.com') ||
     hostname.includes('securetoken.googleapis.com') ||
     (hostname.includes('googleapis.com') && !hostname.includes('fonts.googleapis.com'))

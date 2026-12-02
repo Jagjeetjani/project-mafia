@@ -79,7 +79,10 @@ vi.mock('../src/firebase.js', () => ({
   subscribeAuthState: vi.fn(() => () => {}),
   firebaseRegisterEmailPassword: vi.fn(),
   firebaseSignInEmailPassword: vi.fn(),
+  firebaseSignInWithGoogle: vi.fn(),
+  firebaseConsumeRedirectResult: vi.fn(async () => ({ user: null, error: null, hadPendingRedirect: false })),
   firebaseSignOut: vi.fn(async () => {}),
+  firebaseSendEmailVerification: vi.fn(async () => true),
   firebaseSendPasswordReset: vi.fn(async () => {}),
   firebaseDeleteCurrentAuthUser: vi.fn(async () => {}),
   subscribeToStore: vi.fn(() => () => {}),
@@ -106,8 +109,13 @@ vi.mock('idb', () => ({
       getIdbMap(store).set(val.id ?? val.queueId ?? val.trashId, JSON.parse(JSON.stringify(val)));
     },
     add: async (store, val) => {
+      const keyField = store === '_syncQueue'
+        ? 'queueId'
+        : store === '_syncQueueQuarantine'
+          ? 'quarantineId'
+          : 'trashId';
       const key = store === '_syncQueue' ? queueSeq++ : trashSeq++;
-      const stored = { ...JSON.parse(JSON.stringify(val)), [store === '_syncQueue' ? 'queueId' : 'trashId']: key };
+      const stored = { ...JSON.parse(JSON.stringify(val)), [keyField]: key };
       getIdbMap(store).set(key, stored);
       return key;
     },
@@ -275,15 +283,22 @@ describe('Phase 5 (PRA-HIGH-01) — Invoice GST Normalization, +Custom Item & Di
 });
 
 describe('Phase 5 (PRA-HIGH-02 / HIGH-03 / MED-01 / LOW-01) — CSP, Rules, Guards & Windowed Pagination', () => {
-  it('permits Firebase RTDB JSONP .lp hosts in CSP without unsafe-inline or unsafe-eval', () => {
+  it('permits Firebase RTDB JSONP .lp hosts and reCAPTCHA v3 App Check in CSP without unsafe-inline or unsafe-eval', () => {
     const html = fs.readFileSync(path.resolve('index.html'), 'utf8');
     const cspMatch = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i);
     expect(cspMatch).toBeTruthy();
-    const scriptDirective = cspMatch[1].split(';').find(d => d.trim().startsWith('script-src'));
+    const directives = cspMatch[1].split(';');
+    const scriptDirective = directives.find(d => d.trim().startsWith('script-src'));
+    const connectDirective = directives.find(d => d.trim().startsWith('connect-src'));
+    const frameDirective = directives.find(d => d.trim().startsWith('frame-src'));
     expect(scriptDirective).toContain('https://*.firebasedatabase.app');
     expect(scriptDirective).toContain('https://*.firebaseio.com');
+    expect(scriptDirective).toContain('https://www.google.com/recaptcha/');
+    expect(scriptDirective).toContain('https://www.gstatic.com/recaptcha/');
     expect(scriptDirective).not.toContain("'unsafe-inline'");
     expect(scriptDirective).not.toContain("'unsafe-eval'");
+    expect(connectDirective).toContain('https://firebaseappcheck.googleapis.com');
+    expect(frameDirective).toContain('https://www.google.com/recaptcha/');
   });
 
   it('hardens database.rules.json against worker PII leaks, task tampering, and expense abuse', () => {
@@ -327,5 +342,80 @@ describe('Phase 5 (PRA-HIGH-02 / HIGH-03 / MED-01 / LOW-01) — CSP, Rules, Guar
 
     container.querySelector('button[data-page="26"]').click();
     expect(lastRequestedPage).toBe(26);
+  });
+
+  it('quarantines legacy unowned, cross-UID mismatched, and PERMISSION_DENIED sync queue items without blocking valid offline writes (AUD-7C-MED-01)', async () => {
+    resetPersistentSimulation();
+    resetDbStateForTests();
+    Object.defineProperty(globalThis.navigator, 'onLine', { configurable: true, value: true });
+    setCurrentUser({ id: 1, uid: '1', username: 'admin', name: 'Owner', role: 'admin', status: 'approved' });
+
+    const dbMod = await import('../src/db.js');
+    const idb = await import('idb');
+    const localDb = await idb.openDB();
+
+    // Seed: (1) legacy unowned item, (2) cross-user item belonging to uid_other,
+    //       (3) poisoned item triggering PERMISSION_DENIED, and (4) valid follow-up item for active user '1'
+    await localDb.add('_syncQueue', {
+      action: 'save',
+      storeName: 'projectOrders',
+      data: { id: 'legacy_unowned', name: 'Leak Client', projectName: 'Legacy Leak' },
+      timestamp: 100
+    });
+    await localDb.add('_syncQueue', {
+      action: 'save',
+      storeName: 'projectOrders',
+      ownerUid: 'uid_other_worker',
+      data: { id: 'other_user_order', name: 'Other Client', projectName: 'Other User Draft' },
+      timestamp: 200
+    });
+    await localDb.add('_syncQueue', {
+      action: 'save',
+      storeName: 'projectOrders',
+      ownerUid: '1',
+      data: { id: 'poisoned_denied', name: 'Poisoned Client', projectName: 'Poison Build' },
+      timestamp: 300
+    });
+    await localDb.add('_syncQueue', {
+      action: 'save',
+      storeName: 'projectOrders',
+      ownerUid: '1',
+      data: { id: 'valid_followup', name: 'Valid Client', projectName: 'Valid Build' },
+      timestamp: 400
+    });
+
+    const fb = await import('../src/firebase.js');
+    const origCloudSave = fb.cloudSave.getMockImplementation();
+    fb.cloudSave.mockImplementation(async (storeName, data) => {
+      if (data?.id === 'poisoned_denied') {
+        const permErr = new Error('PERMISSION_DENIED: Permission denied');
+        permErr.code = 'PERMISSION_DENIED';
+        throw permErr;
+      }
+      return origCloudSave ? origCloudSave(storeName, data) : data;
+    });
+
+    try {
+      await initDB(['projectOrders']);
+      const visible = await getAll('projectOrders');
+      // Unowned and cross-user items must NEVER appear in active user's store
+      expect(visible.some(o => o.id === 'legacy_unowned')).toBe(false);
+      expect(visible.some(o => o.id === 'other_user_order')).toBe(false);
+      // Valid item behind poisoned entry must STILL flush cleanly!
+      expect(mockCloudStore.get('projectOrders')?.has('valid_followup')).toBe(true);
+      expect(mockCloudStore.get('projectOrders')?.has('legacy_unowned')).toBe(false);
+      expect(mockCloudStore.get('projectOrders')?.has('other_user_order')).toBe(false);
+      expect(mockCloudStore.get('projectOrders')?.has('poisoned_denied')).toBe(false);
+
+      // Cross-user entry stays intact in _syncQueue while legacy & poisoned entries moved to _syncQueueQuarantine
+      const remainingQueue = Array.from(getIdbMap('_syncQueue').values());
+      expect(remainingQueue.map(q => q.ownerUid)).toEqual(['uid_other_worker']);
+
+      const quarantined = await dbMod.getQuarantinedSyncQueue();
+      expect(quarantined.some(q => q.data?.id === 'legacy_unowned' && q.quarantinedReason === 'missing_or_invalid_owner_uid')).toBe(true);
+      expect(quarantined.some(q => q.data?.id === 'poisoned_denied' && /permanent_cloud_error/i.test(q.quarantinedReason))).toBe(true);
+    } finally {
+      if (origCloudSave) fb.cloudSave.mockImplementation(origCloudSave);
+    }
   });
 });

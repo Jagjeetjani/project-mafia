@@ -1,6 +1,6 @@
 # Firebase Authentication & RTDB Rules Migration Guide (`project-mafia-d940c`)
 
-> **CRITICAL STOP GATE:** Per engineering policy, **no live Firebase Authentication configuration changes, production RTDB records, or RTDB Security Rules deployments have been modified in this phase**. All Phase 6 client Auth, Account Request Approval workflows, and `database.rules.json` checks were verified strictly locally and on a local Firebase Database Emulator (`73/73` checks passing). Execute the manual/CLI steps below only after your explicit approval.
+> **CRITICAL STOP GATE:** Per engineering policy, **no live Firebase Authentication configuration changes, production RTDB records, or RTDB Security Rules deployments have been modified in this phase**. All Phase 6 / 6.1 / 7A / 7B / 7D client Auth, Google Sign-In, Email Verification, Account Approval workflows, and `database.rules.json` checks were verified strictly locally and on a local Firebase Database Emulator. For Spark-plan deployment specifics, see [`PHASE_7_SPARK_DEPLOYMENT_GUIDE.md`](./PHASE_7_SPARK_DEPLOYMENT_GUIDE.md), [`FIREBASE_APP_CHECK_SETUP.md`](./FIREBASE_APP_CHECK_SETUP.md), and [`FIRST_ADMIN_BOOTSTRAP.md`](./FIRST_ADMIN_BOOTSTRAP.md). Execute the manual/CLI steps below only after your explicit approval.
 
 ---
 
@@ -12,14 +12,15 @@
 - **Approval Gate Everywhere:** Operational & business paths explicitly check `root.child('users').child(auth.uid).child('status').val() === 'approved'` and role (`'admin'` or `'worker'`). Authenticated Firebase users whose status is `'pending'`, `'rejected'`, or `'disabled'` are blocked by RTDB rules from all business nodes, `/teamProfiles`, `/orderIndex`, `/workTasks`, and `/staffExpenses`.
 - **`/users/{uid}`:**
   - Read: Self (`auth.uid === $uid`) OR Approved Admin (root listing `/users` denied to non-admins).
-  - Self-registration create (`!data.exists()`): Strictly requires `status === 'pending'` and forbids client-supplied `role`, `approvedBy`, `approvedAt`, `password`, `pinHash`, or `internalNote`.
+  - Self-registration create (`!data.exists()`): Strictly requires `status === 'pending'`, `auth.token.email != null` with case-insensitive normalized email match (`.toLowerCase()`), forbids client-supplied `role`, `approvedBy`, `approvedAt`, `password`, `pinHash`, `pinSalt`, or `internalNote`, and blocks setting `emailVerified: true` unless `auth.token.email_verified === true`.
+  - Email verification sync child rule (`/users/{uid}/emailVerified` & `/registrationRequests/{uid}/emailVerified`): Users can sync `emailVerified: true` ONLY when `auth.uid === $uid && auth.token.email_verified === true`.
   - Updates/Approvals/Role changes/Disable: Approved Admin ONLY.
 - **`/usernames/{normalizedUsername}`:**
   - Root `.read`: `false` and `.write`: `false`.
   - Child `.read`: Strictly `auth != null && (data.child('uid').val() === auth.uid || approvedAdmin)` — blocks unauthenticated probes, pending users, and cross-user email harvesting completely.
-  - Child `.write`: Atomic 1-to-1 binding (`!data.exists() && !root.child('users').child(auth.uid).exists() && newRoot.child('users').child(auth.uid).child('username').val() === $username`), preventing duplicate claims or username squatting.
+  - Child `.write`: Atomic 1-to-1 binding (`!data.exists() && !root.child('users').child(auth.uid).exists() && newData.parent().parent().child('users').child(auth.uid).child('username').val() === $username`), preventing duplicate claims or username squatting.
   - Child `.validate`: Strictly `{ uid, email }` (`^[a-z0-9][a-z0-9_-]{2,29}$`).
-- **`/users/{uid}` & `/registrationRequests/{uid}`:** Cross-path `newRoot` enforcement guarantees pending self-registration writes `/users/$uid`, `/usernames/$username`, and `/registrationRequests/$uid` atomically together; `auth.token.role` JWT claims cannot bypass `/users/{uid}/status === 'approved'`; internal rejection remarks are schema-blocked here.
+- **`/users/{uid}` & `/registrationRequests/{uid}`:** Cross-path `newData.parent().parent()` enforcement guarantees pending self-registration writes `/users/$uid`, `/usernames/$username`, and `/registrationRequests/$uid` atomically together; `auth.token.role` JWT claims cannot bypass `/users/{uid}/status === 'approved'`; internal rejection remarks are schema-blocked here.
 - **`/auditLogs/{logId}`:** Approved Admin read ONLY; append-only write (`!data.exists() && newData.exists() && actorUid === auth.uid`) so neither admins nor workers can edit or delete existing audit events, and secrets/passwords/tokens are schema-rejected.
 - **`/workTasks` & `/staffExpenses`:** `.indexOn` enabled for `assignedAuthUid` and `authUid`; Workers can query strictly their own records (`query.orderByChild === 'assignedAuthUid' && query.equalTo === auth.uid`), update allowed worker progress fields (never `completed`, never reassigning), or log pending expenses (never self-reimbursing).
 - **`/catalog` (518 items w/ wholesale costs & margins), `/projectTemplates`, `/projectOrders`, `/assignmentOrders`, `/materialOrders`, `/porterBatches`, `/customers`, `/invoices`, `/teamMembers`, `/system`:** Approved Admin ONLY.
@@ -72,9 +73,9 @@
 
 ---
 
-## 3. Optional Trusted Cloud Function for Server-Side Username Login
+## 3. Optional Trusted Cloud Function for Server-Side Username Login (Blaze Only)
 
-Because [`database.rules.json`](./database.rules.json) locks `/usernames/*` away from unauthenticated reads to prevent email harvesting, static email+password login works out-of-the-box with zero server code, while username-based sign-in should resolve usernames strictly inside a trusted Cloud Function backed by **Firebase App Check** and **IP rate limiting**:
+While `project-mafia-d940c` remains on the **Spark (FREE)** plan, `VITE_USERNAME_LOOKUP_URL` stays unset and **username-based sign-in is disabled safely** (users sign in using their registered email address without exposing `/usernames/*` publicly). When upgraded to **Blaze** in the future, resolve usernames strictly inside a trusted Gen-2 Cloud Function backed by **Firebase App Check** and **IP rate limiting**:
 
 1. Deploy a Cloud Function (`resolveUsernameForAuth`) via Firebase Functions (Gen 2) with Firebase Admin SDK:
    - Require valid `X-Firebase-AppCheck` token (`getAppCheck().verifyToken(...)`) and per-IP/per-username rate limiting.

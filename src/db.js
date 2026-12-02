@@ -135,7 +135,7 @@ export function isStoreAllowedForSession(storeName) {
 
 // === Local IndexedDB Offline Storage & Sync Queue ===
 const DB_NAME = 'project-mafia-offline-db';
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 
 let localDbPromise = null;
 export function getLocalDB() {
@@ -149,6 +149,9 @@ export function getLocalDB() {
         });
         if (!db.objectStoreNames.contains('_syncQueue')) {
           db.createObjectStore('_syncQueue', { keyPath: 'queueId', autoIncrement: true });
+        }
+        if (!db.objectStoreNames.contains('_syncQueueQuarantine')) {
+          db.createObjectStore('_syncQueueQuarantine', { keyPath: 'quarantineId', autoIncrement: true });
         }
         if (!db.objectStoreNames.contains('_trash')) {
           db.createObjectStore('_trash', { keyPath: 'trashId', autoIncrement: true });
@@ -225,6 +228,8 @@ export async function saveAuthMeta(uidOrProfile, maybeProfile = null) {
       name: profile.name || profile.fullName || profile.username || '',
       role: profile.role === 'admin' || profile.role === 'worker' ? profile.role : null,
       status: profile.status || 'pending',
+      authProvider: profile.authProvider === 'google.com' ? 'google.com' : 'password',
+      emailVerified: Boolean(profile.emailVerified === true),
       teamMemberId: profile.teamMemberId ?? profile.id ?? String(uid),
       specialty: profile.specialty || '',
       avatarColor: profile.avatarColor || '#6366f1',
@@ -287,15 +292,107 @@ export async function getLastActiveMetaUid() {
   }
 }
 
+const PERMANENT_CLOUD_ERROR_CODE_REGEX = /^(permission_denied|permission-denied|unauthenticated|invalid-argument|failed-precondition)$/i;
+
+function normalizeQueueOwnerUid(uid) {
+  if (typeof uid !== 'string') return '';
+  return uid.trim();
+}
+
+function hasValidOwnerUid(entry) {
+  return Boolean(entry && normalizeQueueOwnerUid(entry.ownerUid).length > 0);
+}
+
+function getCloudErrorSummary(err) {
+  const e = /** @type {any} */ (err);
+  return String(e?.code || e?.message || err || 'rejected');
+}
+
+export function isPermanentCloudError(err) {
+  if (!err) return false;
+  const e = /** @type {any} */ (err);
+  const code = String(e.code || '');
+  const msg = String(e.message || err || '');
+  return (
+    PERMANENT_CLOUD_ERROR_CODE_REGEX.test(code) ||
+    /PERMISSION_DENIED|permission denied|insufficient permissions|Unauthorized access to store|validation failed/i.test(msg)
+  );
+}
+
+async function quarantineSyncQueueEntry(db, entry, reason) {
+  if (!db || !entry) return;
+  try {
+    if (db.objectStoreNames.contains('_syncQueueQuarantine')) {
+      const { queueId, ...rest } = entry;
+      await db.add('_syncQueueQuarantine', {
+        ...rest,
+        originalQueueId: queueId ?? null,
+        quarantinedReason: reason,
+        quarantinedAt: new Date().toISOString()
+      });
+    }
+  } catch (qErr) {
+    console.warn('Could not persist quarantined sync queue entry:', qErr);
+  }
+  if (entry.queueId !== undefined && entry.queueId !== null && db.objectStoreNames.contains('_syncQueue')) {
+    await db.delete('_syncQueue', entry.queueId).catch(() => {});
+  }
+}
+
+export async function getQuarantinedSyncQueue() {
+  try {
+    const db = await getLocalDB();
+    if (!db.objectStoreNames.contains('_syncQueueQuarantine')) return [];
+    const items = await db.getAll('_syncQueueQuarantine');
+    return (items || []).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+  } catch {
+    return [];
+  }
+}
+
+async function queueOrQuarantineMutation(action, storeName, data, err, label) {
+  if (isPermanentCloudError(err)) {
+    const ownerUid = normalizeQueueOwnerUid(getSessionUid() ? String(getSessionUid()) : '');
+    const db = await getLocalDB().catch(() => null);
+    if (db) {
+      await quarantineSyncQueueEntry(
+        db,
+        {
+          action,
+          storeName,
+          ownerUid: ownerUid || null,
+          data: data ? JSON.parse(JSON.stringify(data)) : data,
+          timestamp: Date.now()
+        },
+        `permanent_cloud_error:${err?.code || err?.message || 'rejected'}`
+      );
+    }
+    throw err;
+  }
+  console.warn(`Cloud ${label} failed for ${storeName}, queued locally:`, err);
+  await queueOfflineAction(action, storeName, data);
+}
+
 export async function getPendingSyncQueue(ownerUidOverride = undefined) {
   try {
     const db = await getLocalDB();
-    const activeUid = ownerUidOverride !== undefined ? ownerUidOverride : getSessionUid();
+    const rawUid = ownerUidOverride !== undefined ? ownerUidOverride : getSessionUid();
+    const activeUid = normalizeQueueOwnerUid(rawUid ? String(rawUid) : '');
     if (!activeUid) return [];
     const queue = await db.getAll('_syncQueue');
-    return (queue || [])
-      .filter(entry => entry && (!entry.ownerUid || String(entry.ownerUid) === String(activeUid)))
-      .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    const owned = [];
+    for (const entry of (queue || [])) {
+      if (!entry || !hasValidOwnerUid(entry)) {
+        if (entry) {
+          await quarantineSyncQueueEntry(db, entry, 'missing_or_invalid_owner_uid');
+        }
+        continue;
+      }
+      if (normalizeQueueOwnerUid(entry.ownerUid) === activeUid) {
+        owned.push(entry);
+      }
+    }
+    return owned.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
   } catch {
     return [];
   }
@@ -303,11 +400,15 @@ export async function getPendingSyncQueue(ownerUidOverride = undefined) {
 
 async function overlayPendingSyncQueue(storeName, baseItems = [], preloadedQueue = null) {
   const queue = preloadedQueue || await getPendingSyncQueue();
-  const activeUid = getSessionUid();
+  const activeUid = normalizeQueueOwnerUid(getSessionUid() ? String(getSessionUid()) : '');
+  if (!activeUid) {
+    return Array.isArray(baseItems) ? JSON.parse(JSON.stringify(baseItems)) : [];
+  }
   const storeQueue = queue.filter(entry =>
     entry &&
     entry.storeName === storeName &&
-    (!entry.ownerUid || (activeUid && String(entry.ownerUid) === String(activeUid)))
+    hasValidOwnerUid(entry) &&
+    normalizeQueueOwnerUid(entry.ownerUid) === activeUid
   );
   const result = Array.isArray(baseItems) ? JSON.parse(JSON.stringify(baseItems)) : [];
   if (storeQueue.length === 0) return result;
@@ -335,18 +436,20 @@ async function overlayPendingSyncQueue(storeName, baseItems = [], preloadedQueue
 
 export async function queueOfflineAction(action, storeName, data) {
   try {
-    const ownerUid = getSessionUid();
+    const ownerUid = normalizeQueueOwnerUid(getSessionUid() ? String(getSessionUid()) : '');
     if (!ownerUid) return;
     const db = await getLocalDB();
     const targetId = data?.id;
-    // Coalesce stale pending actions ONLY for the same user + same record in this store
+    // Coalesce stale pending actions ONLY for the exact matching owner UID + store + record
     if (targetId !== undefined && targetId !== null) {
       const existingQueue = await db.getAll('_syncQueue');
       for (const entry of existingQueue) {
         if (
+          entry &&
           entry.storeName === storeName &&
           idsEqual(entry.data?.id, targetId) &&
-          (!entry.ownerUid || String(entry.ownerUid) === ownerUid)
+          hasValidOwnerUid(entry) &&
+          normalizeQueueOwnerUid(entry.ownerUid) === ownerUid
         ) {
           await db.delete('_syncQueue', entry.queueId);
         }
@@ -379,7 +482,7 @@ export async function flushOfflineQueue() {
       do {
         pendingReflush = false;
         const activeSession = getSessionSnapshot();
-        const activeUid = activeSession ? String(activeSession.uid || activeSession.id || '') : null;
+        const activeUid = normalizeQueueOwnerUid(activeSession ? String(activeSession.uid || activeSession.id || '') : '');
         if (!activeSession || !activeUid || activeSession.status !== 'approved') break;
 
         const queue = await db.getAll('_syncQueue');
@@ -390,8 +493,21 @@ export async function flushOfflineQueue() {
 
         let stoppedOffline = false;
         for (const item of queue) {
-          if (item.ownerUid && String(item.ownerUid) !== activeUid) continue;
-          if (!isStoreAllowedForSession(item.storeName)) continue;
+          if (!item || !hasValidOwnerUid(item)) {
+            if (item) {
+              await quarantineSyncQueueEntry(db, item, 'missing_or_invalid_owner_uid');
+            }
+            continue;
+          }
+          if (normalizeQueueOwnerUid(item.ownerUid) !== activeUid) continue;
+          if (!isStoreAllowedForSession(item.storeName)) {
+            await quarantineSyncQueueEntry(
+              db,
+              item,
+              `disallowed_store_for_role:${activeSession.role || 'unknown'}`
+            );
+            continue;
+          }
           try {
             if (item.action === 'save' && item.data) {
               await cloudSave(item.storeName, item.data);
@@ -404,6 +520,16 @@ export async function flushOfflineQueue() {
             touchedStores.add(item.storeName);
             totalFlushed++;
           } catch (err) {
+            if (isPermanentCloudError(err)) {
+              const reasonDetail = getCloudErrorSummary(err);
+              console.warn('Quarantining permanently rejected offline sync item:', item?.storeName, reasonDetail);
+              await quarantineSyncQueueEntry(
+                db,
+                item,
+                `permanent_cloud_error:${reasonDetail}`
+              );
+              continue;
+            }
             console.warn('Could not flush item:', item, err);
             stoppedOffline = true;
             break; // Stop immediately if network is still offline/unreachable
@@ -808,6 +934,9 @@ export async function clearSensitiveSessionData(options = {}) {
     if (clearSyncQueue && db.objectStoreNames.contains('_syncQueue')) {
       await db.clear('_syncQueue');
     }
+    if (clearSyncQueue && db.objectStoreNames.contains('_syncQueueQuarantine')) {
+      await db.clear('_syncQueueQuarantine');
+    }
   } catch {
     // ignore metadata clear error
   }
@@ -895,12 +1024,11 @@ export async function add(storeName, data) {
   memoryCache.set(storeName, items);
   await saveToLocalStore(storeName, data);
 
-  // Save to Firebase Cloud (queue if offline)
+  // Save to Firebase Cloud (queue if offline; quarantine/surface permanent permission errors)
   try {
     await cloudSave(storeName, data);
   } catch (err) {
-    console.warn(`Cloud save failed for ${storeName}/${newId}, queued locally:`, err);
-    await queueOfflineAction('save', storeName, data);
+    await queueOrQuarantineMutation('save', storeName, data, err, `save (${newId})`);
   }
 
   await syncDerivedPublicIndexes(storeName, data, false);
@@ -925,12 +1053,11 @@ export async function update(storeName, data) {
   memoryCache.set(storeName, items);
   await saveToLocalStore(storeName, data);
 
-  // Save to Firebase Cloud (queue if offline)
+  // Save to Firebase Cloud (queue if offline; quarantine/surface permanent permission errors)
   try {
     await cloudSave(storeName, data);
   } catch (err) {
-    console.warn(`Cloud update failed for ${storeName}/${data.id}, queued locally:`, err);
-    await queueOfflineAction('save', storeName, data);
+    await queueOrQuarantineMutation('save', storeName, data, err, `update (${data.id})`);
   }
 
   await syncDerivedPublicIndexes(storeName, data, false);
@@ -1053,8 +1180,8 @@ async function deleteDirectWithoutTrash(storeName, id) {
   await deleteFromLocalStore(storeName, id);
   try {
     await cloudDelete(storeName, id);
-  } catch (_err) {
-    await queueOfflineAction('delete', storeName, { id });
+  } catch (err) {
+    await queueOrQuarantineMutation('delete', storeName, { id }, err, `cascade delete (${id})`);
   }
 }
 
@@ -1094,8 +1221,7 @@ export async function remove(storeName, id) {
   try {
     await cloudDelete(storeName, targetKey);
   } catch (err) {
-    console.warn(`Cloud delete failed for ${storeName}/${targetKey}, queued locally:`, err);
-    await queueOfflineAction('delete', storeName, { id: targetKey });
+    await queueOrQuarantineMutation('delete', storeName, { id: targetKey }, err, `delete (${targetKey})`);
   }
 
   if (storeName === 'materialOrders' && found?.batchId) {
@@ -1118,9 +1244,16 @@ export async function clearStore(storeName) {
     if (db.objectStoreNames.contains(storeName)) {
       await db.clear(storeName);
     }
+    const activeUid = normalizeQueueOwnerUid(getSessionUid() ? String(getSessionUid()) : '');
     const queue = await db.getAll('_syncQueue');
     for (const entry of queue) {
-      if (entry.storeName === storeName) {
+      if (
+        entry &&
+        entry.storeName === storeName &&
+        activeUid &&
+        hasValidOwnerUid(entry) &&
+        normalizeQueueOwnerUid(entry.ownerUid) === activeUid
+      ) {
         await db.delete('_syncQueue', entry.queueId);
       }
     }
@@ -1181,6 +1314,27 @@ export async function bulkAdd(storeName, items) {
   try {
     await cloudBulkSave(storeName, prepared);
   } catch (err) {
+    if (isPermanentCloudError(err)) {
+      const ownerUid = normalizeQueueOwnerUid(getSessionUid());
+      const reasonDetail = getCloudErrorSummary(err);
+      const db = await getLocalDB().catch(() => null);
+      if (db) {
+        for (const entry of prepared) {
+          await quarantineSyncQueueEntry(
+            db,
+            {
+              action: 'save',
+              storeName,
+              ownerUid: ownerUid || null,
+              data: entry ? JSON.parse(JSON.stringify(entry)) : entry,
+              timestamp: Date.now()
+            },
+            `permanent_cloud_error:${reasonDetail}`
+          );
+        }
+      }
+      throw err;
+    }
     console.warn(`Cloud bulk save failed for ${storeName}, queueing ${prepared.length} items locally:`, err);
     for (const entry of prepared) {
       await queueOfflineAction('save', storeName, entry);

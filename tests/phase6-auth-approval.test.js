@@ -156,8 +156,15 @@ vi.mock('../src/firebase.js', () => ({
     state.currentAuthUser = userObj;
     return userObj;
   }),
+  firebaseSignInWithGoogle: vi.fn(),
+  firebaseConsumeRedirectResult: vi.fn(async () => ({ user: null, error: null, hadPendingRedirect: false })),
   firebaseSignOut: vi.fn(async () => {
     state.currentAuthUser = null;
+  }),
+  firebaseSendEmailVerification: vi.fn(async (user) => {
+    if (!state.verificationEmailsSent) state.verificationEmailsSent = [];
+    if (user?.email) state.verificationEmailsSent.push(user.email);
+    return true;
   }),
   firebaseSendPasswordReset: vi.fn(async (email) => {
     state.resetEmailsSent.push(email);
@@ -310,6 +317,7 @@ import {
   reactivateAccount,
   changeAccountRole,
   loadAdminAccountManagementData,
+  stripLegacyTeamCredentials,
   resetLoginAttempts,
   setTestSessionUser
 } from '../src/auth.js';
@@ -427,8 +435,10 @@ describe('Phase 6 / 6.1 — Registration, Atomic Claiming, Privacy & Auth Rollba
     seedAdminAccount();
     state.usernameResolverConfigured = false;
 
-    // Username sign-in without Cloud Function lookup throws safe explanation without querying RTDB
-    await expect(signInWithIdentifier('owner', 'AdminPassword123!')).rejects.toThrow(/trusted server lookup Cloud Function|email address/i);
+    // Username sign-in without Cloud Function lookup throws exact Spark notice without querying RTDB
+    await expect(signInWithIdentifier('owner', 'AdminPassword123!')).rejects.toThrow(
+      'Username login is temporarily unavailable. Please sign in using your email address.'
+    );
     await expect(requestPasswordReset('owner')).rejects.toThrow(/email address/i);
     expect(state.cloudGetPathCalls.some(p => String(p).startsWith('usernames/'))).toBe(false);
 
@@ -663,16 +673,157 @@ describe('Phase 6 / 6.1 — Cross-User Cache Isolation, Queue Scoping, Auth UI &
       password: 'NehaPassword9!',
       confirmPassword: 'NehaPassword9!'
     });
+    expect(reg.verificationEmailSent).toBe(true);
+    expect(state.verificationEmailsSent).toContain('neha@mafia.test');
+
+    // Seed legacy team member containing all legacy credential fields to verify complete stripping on link
+    state.rtdbRoot.teamMembers['99'] = {
+      id: 99,
+      name: 'Legacy Neha',
+      role: 'worker',
+      pin: '1234',
+      pinHash: 'legacyhash',
+      pinSalt: 'legacysalt',
+      password: 'plainpassword',
+      passwordHash: 'pwhash'
+    };
+
     await signInWithIdentifier('owner@mafia.test', 'AdminPassword123!');
 
     const mgmt = await loadAdminAccountManagementData();
-    expect(mgmt.accounts.some(a => a.uid === reg.account.uid && a.status === 'pending')).toBe(true);
+    expect(mgmt.accounts.some(a => a.uid === reg.account.uid && a.status === 'pending' && a.emailVerified === false)).toBe(true);
 
     document.getElementById('page-container').innerHTML = renderTeamPage();
     await initTeamPage();
     const reqHtml = document.getElementById('account-requests-tbody').innerHTML;
     expect(reqHtml).toContain('Neha Singh');
+    expect(reqHtml).toContain('Unverified Email');
     expect(reqHtml).not.toContain('NehaPassword9!');
+
+    // Opening Approve modal for unverified applicant requires identity confirmation checkbox
+    const approveBtn = document.querySelector(`.acct-action-btn[data-action="approve"][data-uid="${reg.account.uid}"]`);
+    approveBtn.click();
+    const identityCheckbox = document.getElementById('chk-confirm-email-identity');
+    expect(identityCheckbox).toBeTruthy();
+    expect(identityCheckbox.required).toBe(true);
+    document.getElementById('modal-cancel').click();
+
+    await approveAccount({ targetUid: reg.account.uid, role: 'worker', linkTeamMemberId: 99, expectedStatus: 'pending' });
+    const linkedMember = state.rtdbRoot.teamMembers['99'];
+    expect(linkedMember.authUid).toBe(reg.account.uid);
+    expect(linkedMember).not.toHaveProperty('pin');
+    expect(linkedMember).not.toHaveProperty('pinHash');
+    expect(linkedMember).not.toHaveProperty('pinSalt');
+    expect(linkedMember).not.toHaveProperty('password');
+    expect(linkedMember).not.toHaveProperty('passwordHash');
+
+    // Disable, Reject, Reactivate, Role Change preserve authProvider + emailVerified & clean legacy credentials (F7E-LOW-01 / LOW-03)
+    const uidGoogleMeta = 'uid_google_meta_user';
+    state.rtdbRoot.users[uidGoogleMeta] = {
+      uid: uidGoogleMeta,
+      email: 'gmeta@gmail.com',
+      username: 'g_meta_user',
+      fullName: 'Google Meta User',
+      authProvider: 'google.com',
+      emailVerified: true,
+      status: 'pending',
+      createdAt: '2026-12-01T00:00:00.000Z'
+    };
+    state.rtdbRoot.registrationRequests[uidGoogleMeta] = { ...state.rtdbRoot.users[uidGoogleMeta] };
+
+    const uidVerifiedPw = 'uid_pw_verified_user';
+    state.rtdbRoot.users[uidVerifiedPw] = {
+      uid: uidVerifiedPw,
+      email: 'pwverified@mafia.test',
+      username: 'pw_verified',
+      fullName: 'Verified Pw User',
+      authProvider: 'password',
+      emailVerified: true,
+      status: 'pending',
+      createdAt: '2026-12-01T00:00:00.000Z'
+    };
+    state.rtdbRoot.registrationRequests[uidVerifiedPw] = { ...state.rtdbRoot.users[uidVerifiedPw] };
+
+    await rejectAccount({ targetUid: uidVerifiedPw, note: 'Test reject preserves metadata', expectedStatus: 'pending' });
+    expect(state.rtdbRoot.users[uidVerifiedPw].authProvider).toBe('password');
+    expect(state.rtdbRoot.users[uidVerifiedPw].emailVerified).toBe(true);
+    expect(state.rtdbRoot.registrationRequests[uidVerifiedPw].authProvider).toBe('password');
+    expect(state.rtdbRoot.registrationRequests[uidVerifiedPw].emailVerified).toBe(true);
+
+    await approveAccount({ targetUid: uidVerifiedPw, role: 'worker', expectedStatus: 'rejected' });
+    expect(state.rtdbRoot.users[uidVerifiedPw].authProvider).toBe('password');
+    expect(state.rtdbRoot.users[uidVerifiedPw].emailVerified).toBe(true);
+
+    await approveAccount({ targetUid: uidGoogleMeta, role: 'worker', expectedStatus: 'pending' });
+    expect(state.rtdbRoot.users[uidGoogleMeta].authProvider).toBe('google.com');
+    expect(state.rtdbRoot.users[uidGoogleMeta].emailVerified).toBe(true);
+    expect(state.rtdbRoot.registrationRequests[uidGoogleMeta].authProvider).toBe('google.com');
+    expect(state.rtdbRoot.registrationRequests[uidGoogleMeta].emailVerified).toBe(true);
+
+    await changeAccountRole({ targetUid: uidGoogleMeta, newRole: 'admin', expectedStatus: 'approved' });
+    expect(state.rtdbRoot.users[uidGoogleMeta].authProvider).toBe('google.com');
+    expect(state.rtdbRoot.users[uidGoogleMeta].emailVerified).toBe(true);
+
+    // Seed legacy credential combinations on linked target & unrelated member
+    const linkedMemberId = state.rtdbRoot.users[uidGoogleMeta].teamMemberId;
+    state.rtdbRoot.teamMembers[String(linkedMemberId)] = {
+      ...state.rtdbRoot.teamMembers[String(linkedMemberId)],
+      pin: '1111',
+      pinHash: 'h1',
+      pinSalt: 's1',
+      password: 'p1',
+      passwordHash: 'ph1'
+    };
+    state.rtdbRoot.teamMembers['105'] = {
+      id: 105,
+      name: 'Unrelated Legacy Member',
+      role: 'worker',
+      specialty: 'Untouched',
+      pin: '9999',
+      pinSalt: 'untouched_salt'
+    };
+    state.rtdbRoot.teamMembers['107'] = {
+      id: 107,
+      name: 'Edited Roster Member',
+      username: 'edited_roster',
+      role: 'worker',
+      specialty: 'Electronics',
+      pinSalt: 'salt_only',
+      passwordHash: 'pwhash_only'
+    };
+
+    await disableAccount({ targetUid: uidGoogleMeta, expectedStatus: 'approved' });
+    expect(state.rtdbRoot.users[uidGoogleMeta].authProvider).toBe('google.com');
+    expect(state.rtdbRoot.users[uidGoogleMeta].emailVerified).toBe(true);
+    expect(state.rtdbRoot.registrationRequests[uidGoogleMeta].authProvider).toBe('google.com');
+    expect(state.rtdbRoot.registrationRequests[uidGoogleMeta].emailVerified).toBe(true);
+
+    for (const credKey of ['pin', 'pinHash', 'pinSalt', 'password', 'passwordHash']) {
+      expect(state.rtdbRoot.teamMembers[String(linkedMemberId)]).not.toHaveProperty(credKey);
+    }
+    // Unrelated team member must remain completely untouched
+    expect(state.rtdbRoot.teamMembers['105'].pin).toBe('9999');
+    expect(state.rtdbRoot.teamMembers['105'].pinSalt).toBe('untouched_salt');
+
+    await reactivateAccount({ targetUid: uidGoogleMeta, role: 'worker', expectedStatus: 'disabled' });
+    expect(state.rtdbRoot.users[uidGoogleMeta].authProvider).toBe('google.com');
+    expect(state.rtdbRoot.users[uidGoogleMeta].emailVerified).toBe(true);
+
+    // Editing staff member in Team & Access roster strips partial/all legacy credentials without touching unrelated members
+    resetDbStateForTests();
+    await initDB(['teamMembers', 'workTasks']);
+    await initTeamPage();
+    const editBtn107 = document.querySelector('.edit-member-btn[data-id="107"]');
+    editBtn107.click();
+    const profileForm = document.getElementById('member-profile-form');
+    profileForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(state.rtdbRoot.teamMembers['107'].updatedAt).toBeTruthy();
+    });
+    expect(state.rtdbRoot.teamMembers['107']).not.toHaveProperty('pinSalt');
+    expect(state.rtdbRoot.teamMembers['107']).not.toHaveProperty('passwordHash');
+    expect(state.rtdbRoot.teamMembers['105'].pin).toBe('9999');
+    expect(stripLegacyTeamCredentials({ id: 1, pin: 'x', password: 'y', pinSalt: 'z' })).toEqual({ id: 1 });
 
     await recheckCurrentAccountStatus();
     expect(isAdmin()).toBe(true);
@@ -683,5 +834,51 @@ describe('Phase 6 / 6.1 — Cross-User Cache Isolation, Queue Scoping, Auth UI &
     const authSrc = fs.readFileSync(path.resolve('src/auth.js'), 'utf8');
     expect(authSrc).toContain('import.meta).env?.VITEST');
     expect(fs.readFileSync(path.resolve('src/main.js'), 'utf8')).toContain("cloudGetPath('system/freshStart'");
+
+    // Login screen explicitly renders the Spark username-unavailable message when resolver endpoint is absent
+    state.usernameResolverConfigured = false;
+    await logout();
+    overlay.innerHTML = renderLoginPage(null);
+    expect(document.getElementById('auth-username-unavailable-notice')?.textContent).toContain(
+      'Username login is temporarily unavailable. Please sign in using your email address.'
+    );
+
+    // Bootstrap CLI safety preconditions reject browsers, CI, wrong email, unconfirmed calls, and in-repo credentials
+    const { assertBootstrapPreconditions } = await import('../scripts/bootstrap-first-admin.mjs');
+    expect(() => assertBootstrapPreconditions({ 'confirm-first-admin': true, uid: 'uid_owner_123456' }, {}))
+      .toThrow(/browser context/i);
+    vi.stubGlobal('window', undefined);
+    try {
+      expect(() => assertBootstrapPreconditions({ 'confirm-first-admin': true, uid: 'uid_owner_123456' }, { CI: 'true' }))
+        .toThrow(/CI \/ GitHub Actions/i);
+      expect(() => assertBootstrapPreconditions({ uid: 'uid_owner_123456' }, {}))
+        .toThrow(/--confirm-first-admin/i);
+      expect(() => assertBootstrapPreconditions(
+        { 'confirm-first-admin': true, uid: 'uid_owner_123456', email: 'attacker@example.com' },
+        { GOOGLE_APPLICATION_CREDENTIALS: 'C:\\outside\\sa.json' }
+      )).toThrow(/Owner email mismatch/i);
+      expect(() => assertBootstrapPreconditions(
+        { 'confirm-first-admin': true, uid: 'uid_owner_123456', email: 'jagjeetsinghjani3@gmail.com' },
+        { GOOGLE_APPLICATION_CREDENTIALS: path.resolve('serviceAccountKey.json') }
+      )).toThrow(/inside the repository/i);
+      expect(() => assertBootstrapPreconditions(
+        { 'confirm-first-admin': true, uid: 'uid_owner_123456', email: 'jagjeetsinghjani3@gmail.com' },
+        {
+          GOOGLE_APPLICATION_CREDENTIALS: path.resolve('package.json').replace(/Project Mafia.*/i, 'outside-mafia-cred.json')
+        }
+      )).toThrow(/does not exist/i);
+      const extTempFile = path.resolve(path.parse(process.cwd()).root, 'Windows', 'System32', 'drivers', 'etc', 'hosts');
+      if (fs.existsSync(extTempFile)) {
+        expect(() => assertBootstrapPreconditions(
+          { 'confirm-first-admin': true, uid: 'uid_owner_123456', email: 'jagjeetsinghjani3@gmail.com' },
+          {
+            GOOGLE_APPLICATION_CREDENTIALS: extTempFile,
+            FIREBASE_ADMIN_DIR: path.resolve('node_modules')
+          }
+        )).toThrow(/FIREBASE_ADMIN_DIR.*inside the repository/i);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

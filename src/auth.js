@@ -14,7 +14,10 @@ import {
   subscribeAuthState,
   firebaseRegisterEmailPassword,
   firebaseSignInEmailPassword,
+  firebaseSignInWithGoogle,
+  firebaseConsumeRedirectResult,
   firebaseSignOut,
+  firebaseSendEmailVerification,
   firebaseSendPasswordReset,
   firebaseDeleteCurrentAuthUser,
   cloudGetPath,
@@ -54,6 +57,17 @@ let unsubscribeFirebaseAuth = null;
 let watchedUserUid = null;
 let authBootPromise = null;
 let manualAuthFlowCount = 0;
+let pendingAuthNotice = '';
+
+export function setPendingAuthNotice(message) {
+  pendingAuthNotice = String(message || '').trim();
+}
+
+export function consumePendingAuthNotice() {
+  const msg = pendingAuthNotice;
+  pendingAuthNotice = '';
+  return msg;
+}
 
 function clearLegacyLocalStorageKeys() {
   if (typeof localStorage === 'undefined') return;
@@ -197,11 +211,52 @@ function createAuditId() {
 }
 
 function getErrCode(err) {
-  return String(/** @type {any} */ (err)?.code || '');
+  return String(/** @type {any} */(err)?.code || '');
 }
 
 function getErrMessage(err) {
-  return String(/** @type {any} */ (err)?.message || '');
+  return String(/** @type {any} */(err)?.message || '');
+}
+
+function resolveProviderId(fbUser) {
+  const providers = Array.isArray(fbUser?.providerData) ? fbUser.providerData : [];
+  if (providers.some(p => p?.providerId === 'google.com')) return 'google.com';
+  if (fbUser?.providerId === 'google.com') return 'google.com';
+  return 'password';
+}
+
+export function mapGoogleAuthError(err) {
+  const code = getErrCode(err);
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'Google sign-in was cancelled. No changes were made.';
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.';
+  }
+  if (code === 'auth/operation-not-supported-in-this-environment') {
+    return 'Google popup sign-in is not supported in this browser environment.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'This website domain is not authorized for Google Sign-In in Firebase Console.';
+  }
+  if (code === 'auth/account-exists-with-different-credential') {
+    const email = normalizeEmail(/** @type {any} */(err)?.customData?.email || /** @type {any} */(err)?.email || '');
+    const emailHint = email ? ` (${email})` : '';
+    return `An account already exists with this email${emailHint} using Email & Password. Please sign in with your email and password instead of creating a duplicate profile.`;
+  }
+  if (code === 'auth/credential-already-in-use') {
+    return 'This Google account is already linked to another user profile.';
+  }
+  if (code === 'auth/user-disabled') {
+    return 'This account has been disabled. Please contact your administrator.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error during Google Sign-In. Please check your internet connection.';
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return 'Google Sign-In is not yet enabled in Firebase Console Authentication settings.';
+  }
+  return getErrMessage(err) || 'Google Sign-In could not be completed. Please try again.';
 }
 
 function sanitizePublicAccountState(profile) {
@@ -215,10 +270,13 @@ function sanitizePublicAccountState(profile) {
     name: String(profile.fullName || profile.name || '').trim(),
     role: profile.role === 'admin' || profile.role === 'worker' ? profile.role : null,
     status: /** @type {AccountStatus} */ (
-      ['pending', 'approved', 'rejected', 'disabled'].includes(profile.status)
+      ['pending', 'approved', 'rejected', 'disabled', 'needs_username'].includes(profile.status)
         ? profile.status
         : 'pending'
     ),
+    authProvider: profile.authProvider === 'google.com' ? 'google.com' : 'password',
+    emailVerified: Boolean(profile.emailVerified === true),
+    emailVerificationSyncFailed: Boolean(profile.emailVerificationSyncFailed === true),
     teamMemberId: profile.teamMemberId ?? null,
     specialty: String(profile.specialty || '').trim(),
     avatarColor: String(profile.avatarColor || '#3b82f6'),
@@ -227,15 +285,40 @@ function sanitizePublicAccountState(profile) {
   };
 }
 
+function buildNeedsUsernameProfile(fbUser) {
+  const uid = String(fbUser.uid);
+  const cleanName = String(fbUser.displayName || '').trim() || normalizeEmail(fbUser.email || '').split('@')[0] || 'Team Member';
+  return {
+    uid,
+    id: uid,
+    teamMemberId: null,
+    email: normalizeEmail(fbUser.email || ''),
+    username: '',
+    fullName: cleanName,
+    name: cleanName,
+    role: null,
+    status: /** @type {AccountStatus} */ ('needs_username'),
+    authProvider: resolveProviderId(fbUser),
+    emailVerified: Boolean(fbUser?.emailVerified === true),
+    emailVerificationSyncFailed: false,
+    specialty: '',
+    avatarColor: '#3b82f6',
+    createdAt: null,
+    updatedAt: null,
+    cachedOffline: false
+  };
+}
+
 /**
  * Build a validated session from an RTDB /users/{uid} record (and Auth user fallback).
  * Never surfaces internal admin notes or password/token fields.
- * @param {{ uid: string, email?: string|null, displayName?: string|null }} fbUser
+ * @param {{ uid: string, email?: string|null, displayName?: string|null, providerData?: any[], emailVerified?: boolean, reload?: () => Promise<void>, getIdToken?: (forceRefresh?: boolean) => Promise<string> }} fbUser
  * @param {any} rtdbUser
  * @param {boolean} cachedOffline
+ * @param {{ syncFailed?: boolean }} [syncOptions]
  * @returns {UserSession}
  */
-function buildProfileFromRtdb(fbUser, rtdbUser, cachedOffline = false) {
+function buildProfileFromRtdb(fbUser, rtdbUser, cachedOffline = false, syncOptions = {}) {
   const uid = String(fbUser.uid);
   const fullName = String(
     rtdbUser?.fullName || rtdbUser?.name || fbUser.displayName || rtdbUser?.username || fbUser.email || 'Team User'
@@ -249,6 +332,14 @@ function buildProfileFromRtdb(fbUser, rtdbUser, cachedOffline = false) {
         ? rawStatus
         : 'pending'
   );
+  const rawProvider = rtdbUser?.authProvider || resolveProviderId(fbUser);
+  const authProvider = rawProvider === 'google.com' ? 'google.com' : 'password';
+  const serverVerified = Boolean(rtdbUser?.emailVerified === true);
+  const syncFailed = Boolean(
+    syncOptions?.syncFailed ||
+    (!cachedOffline && fbUser?.emailVerified === true && rtdbUser && rtdbUser.emailVerified !== true)
+  );
+  const emailVerified = Boolean(serverVerified || (cachedOffline && fbUser?.emailVerified === true));
 
   return {
     uid,
@@ -260,6 +351,9 @@ function buildProfileFromRtdb(fbUser, rtdbUser, cachedOffline = false) {
     name: fullName,
     role: validRole,
     status,
+    authProvider,
+    emailVerified,
+    emailVerificationSyncFailed: syncFailed,
     specialty: String(rtdbUser?.specialty || '').trim(),
     avatarColor: String(rtdbUser?.avatarColor || '#3b82f6'),
     createdAt: rtdbUser?.createdAt || null,
@@ -268,12 +362,83 @@ function buildProfileFromRtdb(fbUser, rtdbUser, cachedOffline = false) {
   };
 }
 
+function shouldCollectMissingUsername(rtdbUser) {
+  if (!rtdbUser || typeof rtdbUser !== 'object') return true;
+  if (rtdbUser.status === 'disabled' || rtdbUser.status === 'rejected' || rtdbUser.status === 'approved') {
+    return false;
+  }
+  return !normalizeUsername(rtdbUser.username || '');
+}
+
+async function refreshVerifiedTokenState(fbUser) {
+  if (!fbUser) {
+    return { verified: false, transitioned: false, tokenRefreshed: false, tokenRefreshError: null };
+  }
+  const wasVerified = fbUser.emailVerified === true;
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (!wasVerified && isOnline && typeof fbUser.reload === 'function') {
+    await fbUser.reload().catch(() => { });
+  }
+  const nowVerified = fbUser.emailVerified === true;
+  if (!nowVerified) {
+    return { verified: false, transitioned: false, tokenRefreshed: false, tokenRefreshError: null };
+  }
+
+  const transitioned = !wasVerified && nowVerified;
+  if (transitioned && typeof fbUser.getIdToken === 'function') {
+    try {
+      await fbUser.getIdToken(true);
+      return { verified: true, transitioned: true, tokenRefreshed: true, tokenRefreshError: null };
+    } catch (err) {
+      console.warn('Could not refresh Firebase ID token after verification:', getErrMessage(err));
+      return { verified: true, transitioned: true, tokenRefreshed: false, tokenRefreshError: err };
+    }
+  }
+  return { verified: true, transitioned, tokenRefreshed: false, tokenRefreshError: null };
+}
+
+async function syncEmailVerifiedFlagIfNeeded(fbUser, rtdbUser, tokenState = null) {
+  if (!fbUser || !fbUser.uid || !rtdbUser || typeof rtdbUser !== 'object') {
+    return { rtdbUser, synced: Boolean(rtdbUser?.emailVerified === true), attempted: false, syncFailed: false, error: null };
+  }
+  if (rtdbUser.emailVerified === true) {
+    return { rtdbUser, synced: true, attempted: false, syncFailed: false, error: null };
+  }
+  if (fbUser.emailVerified !== true) {
+    return { rtdbUser, synced: false, attempted: false, syncFailed: false, error: null };
+  }
+  if (tokenState?.tokenRefreshError) {
+    return { rtdbUser, synced: false, attempted: true, syncFailed: true, error: tokenState.tokenRefreshError };
+  }
+
+  if (!tokenState?.tokenRefreshed && typeof fbUser.getIdToken === 'function') {
+    try {
+      await fbUser.getIdToken(true);
+    } catch (tokenErr) {
+      console.warn('Could not force-refresh ID token before RTDB emailVerified sync:', getErrMessage(tokenErr));
+      return { rtdbUser, synced: false, attempted: true, syncFailed: true, error: tokenErr };
+    }
+  }
+
+  try {
+    await cloudUpdatePaths({
+      [`users/${fbUser.uid}/emailVerified`]: true,
+      [`registrationRequests/${fbUser.uid}/emailVerified`]: true
+    });
+    return { rtdbUser: { ...rtdbUser, emailVerified: true }, synced: true, attempted: true, syncFailed: false, error: null };
+  } catch (rtdbErr) {
+    return { rtdbUser, synced: false, attempted: true, syncFailed: true, error: rtdbErr };
+  }
+}
+
 /**
  * Resolve authoritative account status/role from RTDB /users/{uid}.
  * Falls back to cached IDB _authMeta ONLY when offline and ONLY for an already-approved account matching UID.
- * @param {{ uid: string, email?: string|null, displayName?: string|null }} fbUser
+ * Returns `needs_username` when authenticated via Firebase (e.g. Google) before claiming a unique username.
+ * @param {{ uid: string, email?: string|null, displayName?: string|null, providerData?: any[], emailVerified?: boolean, reload?: () => Promise<void>, getIdToken?: (forceRefresh?: boolean) => Promise<string> }} fbUser
+ * @param {{ verified?: boolean, transitioned?: boolean, tokenRefreshed?: boolean, tokenRefreshError?: any } | null} [tokenState]
  */
-async function resolveAuthoritativeProfile(fbUser) {
+async function resolveAuthoritativeProfile(fbUser, tokenState = null) {
   if (!fbUser || !fbUser.uid) return { profile: null, offlineUnverified: false };
 
   const lastMetaUid = await getLastActiveMetaUid();
@@ -283,7 +448,16 @@ async function resolveAuthoritativeProfile(fbUser) {
 
   try {
     const rtdbUser = await cloudGetPath(`users/${fbUser.uid}`, { allowNull: true, timeoutMs: 7000 });
-    const profile = buildProfileFromRtdb(fbUser, rtdbUser || {}, false);
+    if (shouldCollectMissingUsername(rtdbUser)) {
+      await clearSensitiveSessionData({ clearSyncQueue: false });
+      return {
+        profile: buildNeedsUsernameProfile(fbUser),
+        offlineUnverified: false
+      };
+    }
+
+    const syncRes = await syncEmailVerifiedFlagIfNeeded(fbUser, rtdbUser || {}, tokenState);
+    const profile = buildProfileFromRtdb(fbUser, syncRes.rtdbUser, false, { syncFailed: syncRes.syncFailed });
     if (profile.status === 'approved' && (profile.role === 'admin' || profile.role === 'worker')) {
       await saveAuthMeta(profile.uid, profile);
     } else {
@@ -362,7 +536,12 @@ function attachUserStatusWatcher(fbUser) {
 
     const prevSession = getSessionSnapshot();
     const prevAccount = getAccountStateSnapshot();
-    const nextProfile = buildProfileFromRtdb(currentFbUser, rtdbUser || {}, false);
+    if (!rtdbUser && prevAccount?.status === 'needs_username') {
+      return;
+    }
+    const nextProfile = shouldCollectMissingUsername(rtdbUser)
+      ? buildNeedsUsernameProfile(currentFbUser)
+      : buildProfileFromRtdb(currentFbUser, rtdbUser || {}, false);
 
     if (nextProfile.status === 'approved' && (nextProfile.role === 'admin' || nextProfile.role === 'worker')) {
       await saveAuthMeta(nextProfile.uid, nextProfile);
@@ -372,6 +551,8 @@ function attachUserStatusWatcher(fbUser) {
       prevAccount?.status !== nextProfile.status ||
       prevAccount?.role !== nextProfile.role ||
       prevAccount?.teamMemberId !== nextProfile.teamMemberId ||
+      Boolean(prevAccount?.emailVerified) !== Boolean(nextProfile.emailVerified) ||
+      Boolean(prevAccount?.emailVerificationSyncFailed) !== Boolean(nextProfile.emailVerificationSyncFailed) ||
       Boolean(prevSession) !== (nextProfile.status === 'approved');
 
     if (statusChanged) {
@@ -403,13 +584,20 @@ function ensureAuthStateObserver() {
     if (!activeAccount || String(activeAccount.uid) !== String(fbUser.uid)) {
       const { profile } = await resolveAuthoritativeProfile(fbUser);
       await applyResolvedAccountState(profile, true, 'auth_restored');
+      if (profile?.status !== 'needs_username') {
+        attachUserStatusWatcher(fbUser);
+      }
+      return;
     }
-    attachUserStatusWatcher(fbUser);
+    if (activeAccount.status !== 'needs_username') {
+      attachUserStatusWatcher(fbUser);
+    }
   });
 }
 
 /**
- * Initialize Firebase Auth persistence and resolve the current session before rendering app routes.
+ * Initialize Firebase Auth persistence, consume any Google OAuth redirect result,
+ * and resolve the current session before rendering app routes.
  */
 export async function initAuthSession() {
   if (authBootPromise) return authBootPromise;
@@ -419,18 +607,43 @@ export async function initAuthSession() {
     initFirebase();
     initFirebaseAuth();
     await ensureAuthPersistence();
-    ensureAuthStateObserver();
 
-    const fbUser = getCurrentFirebaseAuthUser() || await waitForInitialAuthUser(2500);
-    if (!fbUser) {
-      await clearSensitiveSessionData({ clearSyncQueue: false });
-      return applyResolvedAccountState(null, false, 'boot_unauthenticated');
+    manualAuthFlowCount++;
+    try {
+      const redirectResult = await firebaseConsumeRedirectResult();
+      ensureAuthStateObserver();
+
+      let fbUser = redirectResult?.user || getCurrentFirebaseAuthUser() || await waitForInitialAuthUser(2500);
+      if (redirectResult?.error) {
+        setPendingAuthNotice(mapGoogleAuthError(redirectResult.error));
+      } else if (redirectResult?.hadPendingRedirect && !redirectResult?.user && !fbUser) {
+        setPendingAuthNotice(
+          'Google sign-in redirect did not return an active session (your browser may have blocked storage or cancelled sign-in). Please try Continue with Google again.'
+        );
+      }
+
+      const tokenState = fbUser ? await refreshVerifiedTokenState(fbUser) : null;
+
+      if (fbUser && resolveProviderId(fbUser) === 'google.com' && (!fbUser.email || fbUser.emailVerified === false)) {
+        await firebaseSignOut().catch(() => { });
+        setPendingAuthNotice('Your Google account must provide a verified email address.');
+        fbUser = null;
+      }
+
+      if (!fbUser) {
+        await clearSensitiveSessionData({ clearSyncQueue: false });
+        return applyResolvedAccountState(null, false, 'boot_unauthenticated');
+      }
+
+      const { profile, offlineUnverified } = await resolveAuthoritativeProfile(fbUser, tokenState);
+      if (profile?.status !== 'needs_username') {
+        attachUserStatusWatcher(fbUser);
+      }
+      const result = await applyResolvedAccountState(profile, false, 'boot_resolved');
+      return { ...result, offlineUnverified };
+    } finally {
+      manualAuthFlowCount = Math.max(0, manualAuthFlowCount - 1);
     }
-
-    const { profile, offlineUnverified } = await resolveAuthoritativeProfile(fbUser);
-    attachUserStatusWatcher(fbUser);
-    const result = await applyResolvedAccountState(profile, false, 'boot_resolved');
-    return { ...result, offlineUnverified };
   })().finally(() => {
     authBootPromise = null;
   });
@@ -440,8 +653,9 @@ export async function initAuthSession() {
 
 /**
  * Force an online re-check of /users/{uid} status & role (used by Status screen & reconnect handler).
+ * @param {{ tokenState?: { verified?: boolean, transitioned?: boolean, tokenRefreshed?: boolean, tokenRefreshError?: any } | null }} [options]
  */
-export async function recheckCurrentAccountStatus() {
+export async function recheckCurrentAccountStatus(options = {}) {
   initFirebase();
   initFirebaseAuth();
   const fbUser = getCurrentFirebaseAuthUser();
@@ -449,13 +663,60 @@ export async function recheckCurrentAccountStatus() {
     return applyResolvedAccountState(null, true, 'recheck_unauthenticated');
   }
 
-  const rtdbUser = await cloudGetPath(`users/${fbUser.uid}`, { allowNull: true, timeoutMs: 7000 });
-  const profile = buildProfileFromRtdb(fbUser, rtdbUser || {}, false);
+  const tokenState = options?.tokenState || await refreshVerifiedTokenState(fbUser);
+
+  const rawRtdbUser = await cloudGetPath(`users/${fbUser.uid}`, { allowNull: true, timeoutMs: 7000 });
+  if (shouldCollectMissingUsername(rawRtdbUser)) {
+    await clearSensitiveSessionData({ clearSyncQueue: false });
+    return applyResolvedAccountState(buildNeedsUsernameProfile(fbUser), true, 'recheck_needs_username');
+  }
+  const syncRes = await syncEmailVerifiedFlagIfNeeded(fbUser, rawRtdbUser, tokenState);
+  const profile = buildProfileFromRtdb(fbUser, syncRes.rtdbUser || {}, false, { syncFailed: syncRes.syncFailed });
   if (profile.status === 'approved' && (profile.role === 'admin' || profile.role === 'worker')) {
     await saveAuthMeta(profile.uid, profile);
   }
   attachUserStatusWatcher(fbUser);
   return applyResolvedAccountState(profile, true, 'recheck');
+}
+
+/**
+ * Resend Firebase email verification link for signed-in Email/Password applicants.
+ */
+export async function resendVerificationEmail() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('An internet connection is required to send a verification email.');
+  }
+  initFirebase();
+  initFirebaseAuth();
+  const fbUser = getCurrentFirebaseAuthUser();
+  if (!fbUser) {
+    throw new Error('Please sign in first to send a verification email.');
+  }
+  const tokenState = await refreshVerifiedTokenState(fbUser);
+  if (fbUser.emailVerified === true) {
+    const recheckRes = await recheckCurrentAccountStatus({ tokenState }).catch(() => null);
+    const serverSynced = Boolean(
+      recheckRes &&
+      recheckRes.account?.emailVerified === true &&
+      !recheckRes.account?.emailVerificationSyncFailed
+    );
+    return {
+      alreadyVerified: true,
+      syncedToServer: serverSynced,
+      message: serverSynced
+        ? 'Your email address is already verified and synced.'
+        : 'Your email appears verified in Firebase Auth, but server synchronization failed. Please click Refresh Status to retry.'
+    };
+  }
+  const sent = await firebaseSendEmailVerification(fbUser);
+  if (!sent) {
+    throw new Error('Unable to send verification email right now. Please try again shortly.');
+  }
+  return {
+    alreadyVerified: false,
+    syncedToServer: true,
+    message: `Verification email sent to ${normalizeEmail(fbUser.email || '')}. Please check your inbox and spam folder.`
+  };
 }
 
 /**
@@ -521,12 +782,15 @@ export async function registerAccount(payload) {
     }
 
     const now = new Date().toISOString();
+    const emailVerified = Boolean(fbUser?.emailVerified === true);
     const userRecord = {
       uid: fbUser.uid,
       email: emailCheck.normalized,
       username: usernameCheck.normalized,
       fullName: cleanFullName,
       name: cleanFullName,
+      authProvider: 'password',
+      emailVerified,
       status: 'pending',
       createdAt: now,
       updatedAt: now
@@ -540,6 +804,8 @@ export async function registerAccount(payload) {
       email: emailCheck.normalized,
       username: usernameCheck.normalized,
       fullName: cleanFullName,
+      authProvider: 'password',
+      emailVerified,
       status: 'pending',
       requestedAt: now,
       updatedAt: now
@@ -553,7 +819,7 @@ export async function registerAccount(payload) {
       });
     } catch (rtdbErr) {
       // Atomic cleanup so no orphaned Firebase Auth user remains if username claim / rule check fails
-      await firebaseDeleteCurrentAuthUser().catch(() => firebaseSignOut().catch(() => {}));
+      await firebaseDeleteCurrentAuthUser().catch(() => firebaseSignOut().catch(() => { }));
       const msg = getErrMessage(rtdbErr).toLowerCase();
       if (msg.includes('permission_denied') || msg.includes('permission denied')) {
         throw new Error('This username could not be claimed (it may already be in use). Please try another username.', { cause: rtdbErr });
@@ -561,10 +827,176 @@ export async function registerAccount(payload) {
       throw new Error('Registration could not be finalized. Please check your connection and try again.', { cause: rtdbErr });
     }
 
+    let verificationEmailSent = false;
+    try {
+      verificationEmailSent = Boolean(await firebaseSendEmailVerification(fbUser));
+    } catch (verifyErr) {
+      console.warn('Initial verification email could not be sent:', verifyErr);
+    }
+
     ensureAuthStateObserver();
     attachUserStatusWatcher(fbUser);
     const profile = buildProfileFromRtdb(fbUser, userRecord, false);
-    return applyResolvedAccountState(profile, true, 'registered');
+    const resolved = await applyResolvedAccountState(profile, true, 'registered');
+    return { ...resolved, verificationEmailSent };
+  } finally {
+    manualAuthFlowCount = Math.max(0, manualAuthFlowCount - 1);
+  }
+}
+
+/**
+ * Sign in via Firebase GoogleAuthProvider (popup primary with redirect fallback).
+ * Existing approved/pending/rejected/disabled RTDB profiles are preserved without overwriting;
+ * brand-new accounts enter `needs_username` first to collect a unique username before entering Pending Approval.
+ *
+ * @param {{ allowRedirectFallback?: boolean }} [opts]
+ */
+export async function signInWithGoogle(opts = {}) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('Network error during Google Sign-In. Please check your internet connection.');
+  }
+
+  initFirebase();
+  initFirebaseAuth();
+  setPendingAuthNotice('');
+
+  manualAuthFlowCount++;
+  try {
+    let googleRes;
+    try {
+      googleRes = await firebaseSignInWithGoogle(opts);
+    } catch (err) {
+      throw new Error(mapGoogleAuthError(err), { cause: err });
+    }
+
+    if (googleRes?.redirected) {
+      return { status: 'redirecting', redirected: true, user: null, account: null };
+    }
+
+    const fbUser = googleRes?.user || getCurrentFirebaseAuthUser();
+    if (!fbUser || !fbUser.uid) {
+      throw new Error('Google Sign-In did not return a valid Firebase user session.');
+    }
+    if (!fbUser.email || fbUser.emailVerified === false) {
+      await firebaseSignOut().catch(() => { });
+      throw new Error('Your Google account must provide a verified email address.');
+    }
+
+    resetLoginAttempts(normalizeEmail(fbUser.email));
+    ensureAuthStateObserver();
+
+    const { profile, offlineUnverified } = await resolveAuthoritativeProfile(fbUser);
+    if (profile?.status !== 'needs_username') {
+      attachUserStatusWatcher(fbUser);
+    }
+    const reason = profile?.status === 'needs_username' ? 'google_needs_username' : 'google_signed_in';
+    const resolved = await applyResolvedAccountState(profile, true, reason);
+    return { ...resolved, redirected: false, offlineUnverified };
+  } finally {
+    manualAuthFlowCount = Math.max(0, manualAuthFlowCount - 1);
+  }
+}
+
+/**
+ * Finalize a Google account's first-time registration by claiming a unique private username
+ * and entering the Pending Approval workflow atomically (never self-approving and never overwriting existing users).
+ *
+ * @param {{ fullName?: string, username: string }} payload
+ */
+export async function completeGoogleRegistration(payload) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('An internet connection is required to complete registration.');
+  }
+
+  initFirebase();
+  initFirebaseAuth();
+
+  const fbUser = getCurrentFirebaseAuthUser();
+  if (!fbUser || !fbUser.uid) {
+    throw new Error('Your Google sign-in session is no longer active. Please continue with Google again.');
+  }
+  const cleanEmail = normalizeEmail(fbUser.email || '');
+  const emailCheck = validateEmail(cleanEmail);
+  if (!emailCheck.valid || fbUser.emailVerified === false) {
+    await firebaseSignOut().catch(() => { });
+    throw new Error('A verified email address from Google is required to register.');
+  }
+
+  const fallbackName = String(fbUser.displayName || cleanEmail.split('@')[0] || '').trim();
+  const cleanFullName = String(payload?.fullName ?? fallbackName).trim();
+  if (cleanFullName.length < 2 || cleanFullName.length > 80) {
+    throw new Error('Full name must be between 2 and 80 characters.');
+  }
+
+  const usernameCheck = validateUsername(payload?.username || '');
+  if (!usernameCheck.valid) {
+    throw new Error(usernameCheck.error);
+  }
+
+  manualAuthFlowCount++;
+  try {
+    // Safety guard: never overwrite an existing user profile (race or pre-existing email/password profile)
+    const existingUser = await cloudGetPath(`users/${fbUser.uid}`, { allowNull: true, timeoutMs: 7000 });
+    if (existingUser && !shouldCollectMissingUsername(existingUser)) {
+      const existingProfile = buildProfileFromRtdb(fbUser, existingUser, false);
+      if (existingProfile.status === 'approved' && (existingProfile.role === 'admin' || existingProfile.role === 'worker')) {
+        await saveAuthMeta(existingProfile.uid, existingProfile);
+      }
+      ensureAuthStateObserver();
+      attachUserStatusWatcher(fbUser);
+      return applyResolvedAccountState(existingProfile, true, 'existing_profile_preserved');
+    }
+
+    const now = new Date().toISOString();
+    const userRecord = {
+      uid: fbUser.uid,
+      email: emailCheck.normalized,
+      username: usernameCheck.normalized,
+      fullName: cleanFullName,
+      name: cleanFullName,
+      authProvider: 'google.com',
+      emailVerified: fbUser.emailVerified === true,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now
+    };
+    const usernameIndex = {
+      uid: fbUser.uid,
+      email: emailCheck.normalized
+    };
+    const requestRecord = {
+      uid: fbUser.uid,
+      email: emailCheck.normalized,
+      username: usernameCheck.normalized,
+      fullName: cleanFullName,
+      authProvider: 'google.com',
+      emailVerified: fbUser.emailVerified === true,
+      status: 'pending',
+      requestedAt: now,
+      updatedAt: now
+    };
+
+    try {
+      await cloudUpdatePaths({
+        [`users/${fbUser.uid}`]: userRecord,
+        [`usernames/${usernameCheck.normalized}`]: usernameIndex,
+        [`registrationRequests/${fbUser.uid}`]: requestRecord
+      });
+    } catch (rtdbErr) {
+      const msg = getErrMessage(rtdbErr).toLowerCase();
+      if (msg.includes('permission_denied') || msg.includes('permission denied')) {
+        throw new Error(
+          'Registration could not be completed. This username is already taken, or your email account requires verification before registering. Please choose another username.',
+          { cause: rtdbErr }
+        );
+      }
+      throw new Error('Could not complete Google registration right now. Please check your connection and try again.', { cause: rtdbErr });
+    }
+
+    ensureAuthStateObserver();
+    attachUserStatusWatcher(fbUser);
+    const profile = buildProfileFromRtdb(fbUser, userRecord, false);
+    return applyResolvedAccountState(profile, true, 'google_registered');
   } finally {
     manualAuthFlowCount = Math.max(0, manualAuthFlowCount - 1);
   }
@@ -612,7 +1044,7 @@ export async function signInWithIdentifier(identifier, password) {
     }
     const resolved = await resolveUsernameEmailViaBackend(normalizedUsername);
     if (!resolved.configured) {
-      throw new Error('Username sign-in requires the trusted server lookup Cloud Function to keep user emails private. Please sign in with your registered email address.');
+      throw new Error('Username login is temporarily unavailable. Please sign in using your email address.');
     }
     if (!resolved.email) {
       const attempt = recordFailedAttempt(throttleKey);
@@ -693,7 +1125,7 @@ export async function requestPasswordReset(identifier) {
     }
     const resolved = await resolveUsernameEmailViaBackend(usernameCheck.normalized);
     if (!resolved.configured) {
-      throw new Error('Password reset without a server lookup backend requires entering your registered email address.');
+      throw new Error('Username login is temporarily unavailable. Please enter your registered email address.');
     }
     targetEmail = normalizeEmail(resolved.email || '');
   }
@@ -724,13 +1156,14 @@ export async function requestPasswordReset(identifier) {
  */
 export async function logout() {
   watchedUserUid = null;
+  setPendingAuthNotice('');
   unsubscribeAllPaths();
   setSessionSnapshot(null);
   setAccountStateSnapshot(null);
   clearLegacyLocalStorageKeys();
 
-  await clearSensitiveSessionData({ clearSyncQueue: false }).catch(() => {});
-  await firebaseSignOut().catch(() => {});
+  await clearSensitiveSessionData({ clearSyncQueue: false }).catch(() => { });
+  await firebaseSignOut().catch(() => { });
 
   dispatchAuthChange({ reason: 'logout', status: 'unauthenticated' });
 }
@@ -761,8 +1194,8 @@ export function isWorker() {
  */
 export function setTestSessionUser(user) {
   const inVitest =
-    (typeof import.meta !== 'undefined' && Boolean(/** @type {any} */ (import.meta).env?.VITEST)) ||
-    Boolean(/** @type {any} */ (globalThis)?.process?.env?.VITEST);
+    (typeof import.meta !== 'undefined' && Boolean(/** @type {any} */(import.meta).env?.VITEST)) ||
+    Boolean(/** @type {any} */(globalThis)?.process?.env?.VITEST);
   if (!inVitest) {
     throw new Error('Unauthorized: setTestSessionUser is restricted strictly to test environments.');
   }
@@ -826,6 +1259,28 @@ function buildAuditEntry(actor, action, target, details = {}) {
   };
 }
 
+const LEGACY_CREDENTIAL_FIELDS = ['pin', 'pinHash', 'pinSalt', 'password', 'passwordHash'];
+
+/**
+ * Remove legacy plaintext or hashed credential fields from a team member object before saving.
+ * Does not touch unrelated records.
+ * @param {any} member
+ */
+export function stripLegacyTeamCredentials(member) {
+  if (!member || typeof member !== 'object') return member;
+  for (const field of LEGACY_CREDENTIAL_FIELDS) {
+    delete member[field];
+  }
+  return member;
+}
+
+function resolvePreservedAuthMeta(existingUser, existingRequest) {
+  const rawProvider = existingUser?.authProvider || existingRequest?.authProvider;
+  const authProvider = rawProvider === 'google.com' ? 'google.com' : 'password';
+  const emailVerified = Boolean(existingUser?.emailVerified === true || existingRequest?.emailVerified === true);
+  return { authProvider, emailVerified };
+}
+
 async function prepareLinkedTeamMemberMutation({
   targetUser,
   role,
@@ -862,7 +1317,7 @@ async function prepareLinkedTeamMemberMutation({
     if (existing.authUid && String(existing.authUid) !== String(targetUser.uid)) {
       throw new Error('Conflict: Matching staff roster entry is already bound to a different Auth UID.');
     }
-    const cleanMember = {
+    const cleanMember = stripLegacyTeamCredentials({
       ...existing,
       authUid: String(targetUser.uid),
       name: String(targetUser.fullName || targetUser.name || existing.name || targetUser.username || 'Staff'),
@@ -873,9 +1328,7 @@ async function prepareLinkedTeamMemberMutation({
       avatarColor: String(avatarColor || existing.avatarColor || '#3b82f6'),
       active: Boolean(active),
       updatedAt: now
-    };
-    delete cleanMember.pin;
-    delete cleanMember.pinHash;
+    });
     return { memberId: cleanMember.id, memberRecord: cleanMember };
   }
 
@@ -935,6 +1388,8 @@ export async function loadAdminAccountManagementData() {
       email: normalizeEmail(r.email || ''),
       username: normalizeUsername(r.username || ''),
       fullName: String(r.fullName || r.name || '').trim(),
+      authProvider: r.authProvider === 'google.com' ? 'google.com' : 'password',
+      emailVerified: Boolean(r.emailVerified === true),
       status: r.status || 'pending',
       role: r.assignedRole || null,
       teamMemberId: r.teamMemberId ?? null,
@@ -944,11 +1399,14 @@ export async function loadAdminAccountManagementData() {
   }
   for (const u of users) {
     const req = requestMap.get(String(u.uid));
+    const { authProvider, emailVerified } = resolvePreservedAuthMeta(u, req);
     accountMap.set(String(u.uid), {
       uid: String(u.uid),
       email: normalizeEmail(u.email || req?.email || ''),
       username: normalizeUsername(u.username || req?.username || ''),
       fullName: String(u.fullName || u.name || req?.fullName || '').trim(),
+      authProvider,
+      emailVerified,
       status: u.status || req?.status || 'pending',
       role: u.role === 'admin' || u.role === 'worker' ? u.role : null,
       teamMemberId: u.teamMemberId ?? req?.teamMemberId ?? null,
@@ -998,11 +1456,14 @@ export async function approveAccount(options) {
   }
   assertExpectedStatus(base, options?.expectedStatus);
 
+  const { authProvider, emailVerified } = resolvePreservedAuthMeta(existingUser, existingRequest);
   const targetUser = {
     uid: targetUid,
     email: normalizeEmail(base.email || ''),
     username: normalizeUsername(base.username || ''),
     fullName: String(base.fullName || base.name || base.username || '').trim(),
+    authProvider,
+    emailVerified,
     status: base.status || 'pending',
     role: base.role || null,
     teamMemberId: base.teamMemberId ?? null,
@@ -1025,6 +1486,8 @@ export async function approveAccount(options) {
     username: targetUser.username,
     fullName: targetUser.fullName,
     name: targetUser.fullName,
+    authProvider,
+    emailVerified,
     role,
     status: 'approved',
     teamMemberId: linkedId,
@@ -1038,6 +1501,8 @@ export async function approveAccount(options) {
     email: targetUser.email,
     username: targetUser.username,
     fullName: targetUser.fullName,
+    authProvider,
+    emailVerified,
     status: 'approved',
     assignedRole: role,
     teamMemberId: linkedId,
@@ -1106,12 +1571,15 @@ export async function rejectAccount(options) {
   assertExpectedStatus(base, options?.expectedStatus);
 
   const now = new Date().toISOString();
+  const { authProvider, emailVerified } = resolvePreservedAuthMeta(existingUser, existingRequest);
   const updatedUser = {
     uid: targetUid,
     email: normalizeEmail(base.email || ''),
     username: normalizeUsername(base.username || ''),
     fullName: String(base.fullName || base.name || base.username || '').trim(),
     name: String(base.fullName || base.name || base.username || '').trim(),
+    authProvider,
+    emailVerified,
     status: 'rejected',
     teamMemberId: base.teamMemberId ?? null,
     createdAt: base.createdAt || base.requestedAt || now,
@@ -1122,6 +1590,8 @@ export async function rejectAccount(options) {
     email: updatedUser.email,
     username: updatedUser.username,
     fullName: updatedUser.fullName,
+    authProvider,
+    emailVerified,
     status: 'rejected',
     requestedAt: existingRequest?.requestedAt || updatedUser.createdAt,
     reviewedBy: String(actor.uid || actor.id || ''),
@@ -1174,12 +1644,15 @@ export async function disableAccount(options) {
   await assertNotLastApprovedAdmin(targetUid);
 
   const now = new Date().toISOString();
+  const { authProvider, emailVerified } = resolvePreservedAuthMeta(existingUser, existingRequest);
   const updatedUser = {
     uid: targetUid,
     email: normalizeEmail(base.email || ''),
     username: normalizeUsername(base.username || ''),
     fullName: String(base.fullName || base.name || base.username || '').trim(),
     name: String(base.fullName || base.name || base.username || '').trim(),
+    authProvider,
+    emailVerified,
     role: base.role === 'admin' || base.role === 'worker' ? base.role : null,
     status: 'disabled',
     teamMemberId: base.teamMemberId ?? null,
@@ -1191,6 +1664,8 @@ export async function disableAccount(options) {
     email: updatedUser.email,
     username: updatedUser.username,
     fullName: updatedUser.fullName,
+    authProvider,
+    emailVerified,
     status: 'disabled',
     assignedRole: updatedUser.role,
     teamMemberId: updatedUser.teamMemberId,
@@ -1205,9 +1680,7 @@ export async function disableAccount(options) {
     const members = await getAll('teamMembers');
     const linked = members.find(m => String(m.id) === String(updatedUser.teamMemberId) || String(m.authUid) === targetUid);
     if (linked) {
-      updatedMember = { ...linked, active: false, updatedAt: now };
-      delete updatedMember.pin;
-      delete updatedMember.pinHash;
+      updatedMember = stripLegacyTeamCredentials({ ...linked, active: false, updatedAt: now });
     }
   }
 
@@ -1301,6 +1774,7 @@ export async function changeAccountRole(options) {
   });
 
   const now = new Date().toISOString();
+  const { authProvider, emailVerified } = resolvePreservedAuthMeta(existingUser, existingRequest);
   const updatedUser = {
     ...base,
     uid: targetUid,
@@ -1308,6 +1782,8 @@ export async function changeAccountRole(options) {
     username: normalizeUsername(base.username || ''),
     fullName: String(base.fullName || base.name || base.username || '').trim(),
     name: String(base.fullName || base.name || base.username || '').trim(),
+    authProvider,
+    emailVerified,
     role: newRole,
     status: base.status === 'approved' ? 'approved' : (base.status || 'pending'),
     teamMemberId: linkedId,
@@ -1319,6 +1795,8 @@ export async function changeAccountRole(options) {
     email: updatedUser.email,
     username: updatedUser.username,
     fullName: updatedUser.fullName,
+    authProvider,
+    emailVerified,
     status: updatedUser.status,
     assignedRole: newRole,
     teamMemberId: linkedId,

@@ -9,9 +9,14 @@ import {
   getAuth,
   setPersistence,
   browserLocalPersistence,
+  GoogleAuthProvider,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
+  signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signOut as fbSignOut,
+  sendEmailVerification as fbSendEmailVerification,
   sendPasswordResetEmail as fbSendPasswordResetEmail,
   onAuthStateChanged as fbOnAuthStateChanged,
   updateProfile as fbUpdateProfile,
@@ -31,21 +36,24 @@ import {
   goOffline,
   goOnline
 } from 'firebase/database';
+import {
+  initializeAppCheck,
+  ReCaptchaV3Provider,
+  getToken as fbGetAppCheckToken
+} from 'firebase/app-check';
 import { getSessionSnapshot } from './sessionStore.js';
-
-const env = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : {};
 
 // Support Vite environment variables for multi-environment / GitHub Secrets builds,
 // keeping the current config fallback until external Firebase secrets cutover is approved.
 export const firebaseConfig = {
-  apiKey: env.VITE_FIREBASE_API_KEY || "AIzaSyD42FdIg6xJbGRsWisehrzPfTlsMVfM2E0",
-  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || "project-mafia-d940c.firebaseapp.com",
-  databaseURL: env.VITE_FIREBASE_DATABASE_URL || "https://project-mafia-d940c-default-rtdb.asia-southeast1.firebasedatabase.app",
-  projectId: env.VITE_FIREBASE_PROJECT_ID || "project-mafia-d940c",
-  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || "project-mafia-d940c.firebasestorage.app",
-  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || "820279441636",
-  appId: env.VITE_FIREBASE_APP_ID || "1:820279441636:web:09355e092efa17d97c54f1",
-  measurementId: env.VITE_FIREBASE_MEASUREMENT_ID || "G-42B644YT7Q"
+  apiKey: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_FIREBASE_API_KEY) || "AIzaSyD42FdIg6xJbGRsWisehrzPfTlsMVfM2E0",
+  authDomain: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_FIREBASE_AUTH_DOMAIN) || "project-mafia-d940c.firebaseapp.com",
+  databaseURL: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_FIREBASE_DATABASE_URL) || "https://project-mafia-d940c-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_FIREBASE_PROJECT_ID) || "project-mafia-d940c",
+  storageBucket: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_FIREBASE_STORAGE_BUCKET) || "project-mafia-d940c.firebasestorage.app",
+  messagingSenderId: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_FIREBASE_MESSAGING_SENDER_ID) || "820279441636",
+  appId: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_FIREBASE_APP_ID) || "1:820279441636:web:09355e092efa17d97c54f1",
+  measurementId: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_FIREBASE_MEASUREMENT_ID) || "G-42B644YT7Q"
 };
 
 export const CLOUD_READ_TIMEOUT_MS = 3500;
@@ -53,6 +61,8 @@ export const CLOUD_WRITE_TIMEOUT_MS = 2500;
 
 let app = null;
 let auth = null;
+let appCheck = null;
+let appCheckConfiguredKey = '';
 let persistencePromise = null;
 let rtdb = null;
 let isConnected = false;
@@ -147,6 +157,93 @@ function bindConnectivityEvents() {
   });
 }
 
+function isPlaceholderConfigValue(val) {
+  const s = String(val || '').trim();
+  if (!s) return true;
+  return /^(your[_-]|placeholder|replace|changeme|example|xxx+|test[_-]?key$)/i.test(s);
+}
+
+/**
+ * Resolve the public reCAPTCHA v3 App Check site key from Vite env (never placeholder or secret values).
+ * @returns {string}
+ */
+export function getConfiguredAppCheckSiteKey() {
+  const procEnv = typeof globalThis !== 'undefined' && globalThis.process?.env ? globalThis.process.env : {};
+  const raw =
+    (typeof import.meta !== 'undefined' ? import.meta.env?.VITE_RECAPTCHA_SITE_KEY : undefined) ||
+    (typeof import.meta !== 'undefined' ? import.meta.env?.VITE_FIREBASE_APP_CHECK_SITE_KEY : undefined) ||
+    procEnv.VITE_RECAPTCHA_SITE_KEY ||
+    procEnv.VITE_FIREBASE_APP_CHECK_SITE_KEY ||
+    '';
+  const clean = String(raw || '').trim();
+  return isPlaceholderConfigValue(clean) ? '' : clean;
+}
+
+export function hasAppCheckSiteKey() {
+  return Boolean(getConfiguredAppCheckSiteKey());
+}
+
+/**
+ * Lazily initialize Firebase App Check (ReCaptchaV3Provider) ONLY when a genuine public site key
+ * is supplied via Vite env vars and running in a browser context. Never breaks local dev or tests.
+ */
+export function initFirebaseAppCheck() {
+  const siteKey = getConfiguredAppCheckSiteKey();
+  if (!siteKey || typeof window === 'undefined') {
+    return null;
+  }
+  if (!app) {
+    initFirebase();
+  }
+  if (!app) return null;
+  if (appCheck && appCheckConfiguredKey === siteKey) {
+    return appCheck;
+  }
+  try {
+    appCheck = initializeAppCheck(app, {
+      provider: new ReCaptchaV3Provider(siteKey),
+      isTokenAutoRefreshEnabled: true
+    });
+    appCheckConfiguredKey = siteKey;
+    return appCheck;
+  } catch (err) {
+    console.warn('Firebase App Check initialization skipped:', /** @type {any} */ (err)?.message || err);
+    appCheck = null;
+    appCheckConfiguredKey = '';
+    return null;
+  }
+}
+
+export function getAppCheckStatus() {
+  return {
+    configured: hasAppCheckSiteKey(),
+    initialized: Boolean(appCheck),
+    provider: 'recaptcha-v3'
+  };
+}
+
+/**
+ * Fetch an App Check attestation header for backend requests when App Check is active.
+ * Returns `{}` safely when App Check is unconfigured or unavailable locally.
+ * @returns {Promise<Record<string, string>>}
+ */
+export async function getAppCheckTokenHeader() {
+  const instance = appCheck || initFirebaseAppCheck();
+  if (!instance) return {};
+  try {
+    const tokenRes = await withCloudTimeout(
+      fbGetAppCheckToken(instance, false),
+      CLOUD_READ_TIMEOUT_MS,
+      'getAppCheckToken'
+    );
+    const token = String(tokenRes?.token || '').trim();
+    return token ? { 'X-Firebase-AppCheck': token } : {};
+  } catch (err) {
+    console.warn('App Check token unavailable:', /** @type {any} */ (err)?.message || err);
+    return {};
+  }
+}
+
 /**
  * Initialize Firebase connection and status tracking
  */
@@ -161,6 +258,7 @@ export function initFirebase() {
       clearStaleWebsocketFailureFlag();
     }
     app = initializeApp(firebaseConfig);
+    initFirebaseAppCheck();
     rtdb = getDatabase(app);
 
     // Track online/offline status
@@ -192,6 +290,8 @@ export function resetFirebaseStateForTests() {
   unsubscribeAllPaths();
   app = null;
   auth = null;
+  appCheck = null;
+  appCheckConfiguredKey = '';
   persistencePromise = null;
   rtdb = null;
   isConnected = false;
@@ -289,12 +389,111 @@ export async function firebaseSignInEmailPassword(email, password) {
   return cred.user;
 }
 
+const GOOGLE_REDIRECT_FLAG = 'pm_google_redirect_pending';
+
+export function createGoogleAuthProvider() {
+  const provider = new GoogleAuthProvider();
+  provider.addScope('email');
+  provider.addScope('profile');
+  provider.setCustomParameters({ prompt: 'select_account' });
+  return provider;
+}
+
+/**
+ * Sign in via Google OAuth popup first, falling back to redirect when popups are blocked
+ * or unsupported (while preserving explicit user cancellation and error codes).
+ * @param {{ allowRedirectFallback?: boolean }} [opts]
+ * @returns {Promise<{ user: any | null, redirected: boolean }>}
+ */
+export async function firebaseSignInWithGoogle(opts = {}) {
+  const { allowRedirectFallback = true } = opts || {};
+  const authInstance = await ensureAuthPersistence();
+  const provider = createGoogleAuthProvider();
+  try {
+    const cred = await signInWithPopup(authInstance, provider);
+    return { user: cred?.user || null, redirected: false };
+  } catch (err) {
+    const code = String(/** @type {any} */ (err)?.code || '');
+    const shouldFallbackToRedirect =
+      allowRedirectFallback &&
+      typeof window !== 'undefined' &&
+      (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment');
+
+    if (shouldFallbackToRedirect) {
+      try {
+        sessionStorage.setItem(GOOGLE_REDIRECT_FLAG, '1');
+      } catch {
+        // Ignore restricted sessionStorage
+      }
+      try {
+        await signInWithRedirect(authInstance, provider);
+        return { user: null, redirected: true };
+      } catch (redirectErr) {
+        try { sessionStorage.removeItem(GOOGLE_REDIRECT_FLAG); } catch { /* ignore */ }
+        // Attach original popup-blocked hint if redirect also failed because environment rejected it
+        const redCode = String(/** @type {any} */ (redirectErr)?.code || '');
+        if (!redCode && code) {
+          /** @type {any} */ (redirectErr).code = code;
+        }
+        throw redirectErr;
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Consume any pending Google Sign-In redirect result cleanly at app startup.
+ * @returns {Promise<{ user: any | null, error: any | null, hadPendingRedirect: boolean }>}
+ */
+export async function firebaseConsumeRedirectResult() {
+  let hadPendingRedirect = false;
+  try {
+    hadPendingRedirect = sessionStorage.getItem(GOOGLE_REDIRECT_FLAG) === '1';
+    sessionStorage.removeItem(GOOGLE_REDIRECT_FLAG);
+  } catch {
+    // ignore restricted sessionStorage
+  }
+
+  try {
+    const authInstance = await ensureAuthPersistence();
+    const cred = await withCloudTimeout(
+      getRedirectResult(authInstance),
+      8000,
+      'firebaseConsumeRedirectResult'
+    );
+    return {
+      user: cred?.user || null,
+      error: null,
+      hadPendingRedirect
+    };
+  } catch (err) {
+    return {
+      user: null,
+      error: err,
+      hadPendingRedirect
+    };
+  }
+}
+
 export async function firebaseSignOut() {
   unsubscribeAllPaths();
   const authInstance = initFirebaseAuth();
   if (authInstance) {
     await fbSignOut(authInstance);
   }
+}
+
+export async function firebaseSendEmailVerification(user = null) {
+  const authInstance = await ensureAuthPersistence();
+  const targetUser = user || authInstance?.currentUser;
+  if (!targetUser) return false;
+  await withCloudTimeout(
+    fbSendEmailVerification(targetUser),
+    8000,
+    'firebaseSendEmailVerification'
+  );
+  return true;
 }
 
 export async function firebaseSendPasswordReset(email) {
@@ -574,8 +773,18 @@ export async function cloudUpdatePaths(updates, { timeoutMs = CLOUD_WRITE_TIMEOU
   return cleanUpdates;
 }
 
+function getConfiguredUsernameLookupEndpoint() {
+  const procEnv = typeof globalThis !== 'undefined' && globalThis.process?.env ? globalThis.process.env : {};
+  const raw =
+    (typeof import.meta !== 'undefined' ? import.meta.env?.VITE_USERNAME_LOOKUP_URL : undefined) ||
+    procEnv.VITE_USERNAME_LOOKUP_URL ||
+    '';
+  const clean = String(raw || '').trim();
+  return isPlaceholderConfigValue(clean) ? '' : clean;
+}
+
 export function hasUsernameResolverEndpoint() {
-  return Boolean(String(env.VITE_USERNAME_LOOKUP_URL || '').trim());
+  return Boolean(getConfiguredUsernameLookupEndpoint());
 }
 
 /**
@@ -584,16 +793,20 @@ export function hasUsernameResolverEndpoint() {
  * @param {string} normalizedUsername
  */
 export async function resolveUsernameEmailViaBackend(normalizedUsername) {
-  const endpoint = String(env.VITE_USERNAME_LOOKUP_URL || '').trim();
+  const endpoint = getConfiguredUsernameLookupEndpoint();
   if (!endpoint) {
     return { configured: false, email: '' };
   }
+  const appCheckHeaders = await getAppCheckTokenHeader();
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), CLOUD_READ_TIMEOUT_MS) : null;
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...appCheckHeaders
+      },
       body: JSON.stringify({ username: normalizedUsername }),
       signal: controller ? controller.signal : undefined
     });

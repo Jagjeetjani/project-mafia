@@ -31,7 +31,7 @@
 | `customers/` | Test & auto-extracted sample contacts | Rebuild clean directory automatically from real customer orders. |
 | `invoices/` | Historical test invoices & sequential preview stubs | Start invoice numbering fresh without test invoices. |
 | `orderIndex/` | Derived sanitized task/expense order picker index | Rebuild cleanly (`0` entries initially) as real projects & assignments are created. |
-| `teamMembers/` & `teamProfiles/` (Legacy pre-Auth entries ONLY) | Legacy hardcoded staff profiles containing old `pin` / `pinHash` (`admin`, `rahul`, `priya` seeded with default `'1234'`) | Replace old PIN profiles cleanly as real team members create accounts and get approved (linking new Firebase Auth UIDs cleanly). |
+| `teamMembers/` & `teamProfiles/` (Legacy pre-Auth entries ONLY) | Legacy hardcoded staff profiles containing old `pin` / `pinHash` / `pinSalt` (`admin`, `rahul`, `priya` seeded with default `'1234'`) | Scrub all unlinked legacy credential fields (`pin`, `pinHash`, `pinSalt`, `password`, `passwordHash`) cleanly; link retained staff via Admin approval / `--link-legacy-team-id` (which strips legacy credentials automatically) or remove obsolete entries. |
 
 ---
 

@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 
 export type UserRole = 'admin' | 'worker';
-export type AccountStatus = 'pending' | 'approved' | 'rejected' | 'disabled';
+export type AccountStatus = 'pending' | 'approved' | 'rejected' | 'disabled' | 'needs_username';
 
 export interface UserSession {
   id: string | number;
@@ -12,6 +12,9 @@ export interface UserSession {
   name: string;
   role: UserRole | null;
   status: AccountStatus;
+  authProvider?: string;
+  emailVerified?: boolean;
+  emailVerificationSyncFailed?: boolean;
   teamMemberId?: string | number | null;
   specialty?: string;
   avatarColor?: string;
@@ -29,6 +32,8 @@ export interface RegistrationRequest {
   username: string;
   fullName: string;
   status: AccountStatus;
+  authProvider?: string;
+  emailVerified?: boolean;
   role?: UserRole | null;
   requestedRole?: UserRole;
   assignedRole?: UserRole | null;
@@ -77,4 +82,23 @@ export interface ProjectRecipe {
   category?: string;
   defaultPayment?: number;
   components: Array<{ name: string; qty: number }>;
+}
+
+interface ImportMetaEnv {
+  readonly VITE_FIREBASE_API_KEY?: string;
+  readonly VITE_FIREBASE_AUTH_DOMAIN?: string;
+  readonly VITE_FIREBASE_DATABASE_URL?: string;
+  readonly VITE_FIREBASE_PROJECT_ID?: string;
+  readonly VITE_FIREBASE_STORAGE_BUCKET?: string;
+  readonly VITE_FIREBASE_MESSAGING_SENDER_ID?: string;
+  readonly VITE_FIREBASE_APP_ID?: string;
+  readonly VITE_FIREBASE_MEASUREMENT_ID?: string;
+  readonly VITE_RECAPTCHA_SITE_KEY?: string;
+  readonly VITE_FIREBASE_APP_CHECK_SITE_KEY?: string;
+  readonly VITE_USERNAME_LOOKUP_URL?: string;
+  readonly VITEST?: string | boolean;
+}
+
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
 }
