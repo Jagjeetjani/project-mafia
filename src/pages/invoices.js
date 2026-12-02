@@ -775,7 +775,7 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         </div>
 
         <!-- Items Table Header -->
-        <div style="display:grid; grid-template-columns: 2.2fr 0.8fr 1fr 1fr 1fr 1fr 1fr 1fr auto; gap:6px; font-size:0.75rem; font-weight:700; color:var(--text-tertiary); text-transform:uppercase; padding:0 8px 6px;">
+        <div id="inv-items-header" style="display:grid; grid-template-columns: 2.2fr 0.8fr 1fr 1fr 1fr 1fr 1fr 1fr auto; gap:6px; font-size:0.75rem; font-weight:700; color:var(--text-tertiary); text-transform:uppercase; padding:0 8px 6px;">
           <div>Item Name</div>
           <div style="text-align:center;">Qty</div>
           <div style="text-align:right;">Pre-Tax Rate</div>
@@ -910,14 +910,14 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
   }
 
   function recalculateAndRender({ rebuildRows = true } = {}) {
-    // Read delivery inputs
+    // Read delivery inputs (clamped >= 0 so invalid/negative inputs cannot corrupt totals)
     currentDelivery.deliveryService = document.getElementById('inv-delivery-service').value;
-    currentDelivery.paidDeliveryFee = parseFloat(document.getElementById('inv-paid-delivery').value) || 0;
-    currentDelivery.packagingMisc = parseFloat(document.getElementById('inv-packaging-misc').value) || 0;
+    currentDelivery.paidDeliveryFee = Math.max(0, parseFloat(document.getElementById('inv-paid-delivery').value) || 0);
+    currentDelivery.packagingMisc = Math.max(0, parseFloat(document.getElementById('inv-packaging-misc').value) || 0);
     const rawCustFee = parseFloat(document.getElementById('inv-customer-delivery-fee').value);
-    currentDelivery.customerDeliveryFeeAmount = Number.isNaN(rawCustFee) ? 0 : rawCustFee;
+    currentDelivery.customerDeliveryFeeAmount = Number.isFinite(rawCustFee) ? Math.max(0, rawCustFee) : 0;
     const rawThreshold = parseFloat(document.getElementById('inv-delivery-threshold').value);
-    currentDelivery.deliveryThreshold = Number.isNaN(rawThreshold) ? 700 : rawThreshold;
+    currentDelivery.deliveryThreshold = Number.isFinite(rawThreshold) ? Math.max(0, rawThreshold) : 700;
     const rawDiscount = parseFloat(document.getElementById('inv-discount')?.value);
     currentDelivery.discount = Number.isFinite(rawDiscount) && rawDiscount > 0 ? rawDiscount : 0;
 
@@ -935,6 +935,17 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
 
     itemsCountEl.textContent = currentItems.length;
 
+    const showInternal = showInternalCheck.checked;
+    const headerRow = document.getElementById('inv-items-header');
+    if (headerRow) {
+      headerRow.style.gridTemplateColumns = showInternal
+        ? '2.2fr 0.8fr 1fr 1fr 1fr 1fr 1fr 1fr auto'
+        : '2.2fr 0.8fr 1fr 1fr 1fr 1fr auto';
+    }
+    document.querySelectorAll('.col-internal-header').forEach(el => {
+      el.style.display = showInternal ? 'block' : 'none';
+    });
+
     const existingRows = itemsContainer.querySelectorAll('.invoice-item-calc-row');
     const canPatchInPlace = !rebuildRows && existingRows.length === calculatedData.items.length;
 
@@ -947,10 +958,6 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
         </div>
       `;
     } else {
-      const showInternal = showInternalCheck.checked;
-      document.querySelectorAll('.col-internal-header').forEach(el => {
-        el.style.display = showInternal ? 'block' : 'none';
-      });
 
       const stdRates = [0, 0.05, 0.12, 0.18, 0.28];
       itemsContainer.innerHTML = calculatedData.items.map((item, idx) => {
@@ -1130,12 +1137,17 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     if (currentMappedComponentOrderId) {
       const existingOrder = materialOrders.find(m => idsEqual(m.id, currentMappedComponentOrderId));
       if (existingOrder) {
+        const existingReceived = parseFloat(existingOrder.received) || 0;
+        const nextReceived = isPaid && existingReceived < custTotal ? custTotal : existingReceived;
+        const nextBalance = Math.max(0, parseFloat((custTotal - nextReceived).toFixed(2)));
         await update('materialOrders', {
           ...existingOrder,
           materialItem: formattedItems,
           qty: totalQty,
           unitPrice: totalQty > 0 ? parseFloat((custTotal / totalQty).toFixed(2)) : custTotal,
           totalPrice: custTotal,
+          received: nextReceived,
+          balance: nextBalance,
           wholesaleTotal: wholesaleTotal,
           netProfit: netProfit,
           customerName: custName || existingOrder.customerName,
@@ -1378,12 +1390,18 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
     }
     if (pretaxInput) {
       const idx = parseInt(pretaxInput.dataset.idx, 10);
-      if (currentItems[idx]) currentItems[idx].unit_price_excl_tax = parseFloat(pretaxInput.value) || 0;
+      if (currentItems[idx]) {
+        const val = parseFloat(pretaxInput.value);
+        currentItems[idx].unit_price_excl_tax = Number.isFinite(val) && val > 0 ? val : 0;
+      }
       recalculateAndRender({ rebuildRows: false });
     }
     if (wholesaleInput) {
       const idx = parseInt(wholesaleInput.dataset.idx, 10);
-      if (currentItems[idx]) currentItems[idx].wholesale_unit_cost = parseFloat(wholesaleInput.value) || 0;
+      if (currentItems[idx]) {
+        const val = parseFloat(wholesaleInput.value);
+        currentItems[idx].wholesale_unit_cost = Number.isFinite(val) && val > 0 ? val : 0;
+      }
       recalculateAndRender({ rebuildRows: false });
     }
   });
@@ -1548,10 +1566,65 @@ export async function openInvoiceStudioModal(existingInvoice = null, preselected
 }
 
 /**
+ * Normalize an invoice through calculateInvoice so Studio, Print/Tax Invoice,
+ * Internal Profit Report, and WhatsApp Quotations always agree on a single math source.
+ */
+export function normalizeInvoiceForDisplay(invoice) {
+  if (!invoice || typeof invoice !== 'object') {
+    return calculateInvoice([], {}, {});
+  }
+
+  const rawItems = Array.isArray(invoice.items) ? invoice.items : [];
+  const rawDel = (invoice.delivery && typeof invoice.delivery === 'object') ? invoice.delivery : {};
+  const rawMeta = (invoice.metadata && typeof invoice.metadata === 'object') ? invoice.metadata : {};
+  const rawCust = (invoice.customer && typeof invoice.customer === 'object') ? invoice.customer : {};
+  const discountFallback = rawDel.discount !== undefined ? rawDel.discount : rawCust.discount;
+
+  if (rawItems.length === 0 && rawCust.grand_total !== undefined) {
+    const parsedThreshold = parseFloat(rawDel.deliveryThreshold);
+    const threshold = Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 700;
+    const toNum = (v) => {
+      const n = parseFloat(v);
+      return Number.isFinite(n) ? parseFloat(n.toFixed(2)) : 0;
+    };
+    const emptyCalc = calculateInvoice([], { ...rawDel, discount: discountFallback }, rawMeta);
+    return {
+      ...invoice,
+      items: [],
+      delivery: { ...emptyCalc.delivery, deliveryThreshold: threshold },
+      customer: {
+        ...emptyCalc.customer,
+        subtotal: toNum(rawCust.subtotal),
+        total_gst: toNum(rawCust.total_gst),
+        discount: Math.max(0, toNum(discountFallback)),
+        delivery_fee: Math.max(0, toNum(rawCust.delivery_fee)),
+        is_free_delivery: Boolean(rawCust.is_free_delivery),
+        round_off: toNum(rawCust.round_off),
+        grand_total: toNum(rawCust.grand_total)
+      },
+      internal: (invoice.internal && typeof invoice.internal === 'object') ? invoice.internal : emptyCalc.internal,
+      metadata: { ...emptyCalc.metadata, ...rawMeta }
+    };
+  }
+
+  const recalculated = calculateInvoice(rawItems, { ...rawDel, discount: discountFallback }, rawMeta);
+  return {
+    ...invoice,
+    ...recalculated,
+    id: invoice.id,
+    displayId: invoice.displayId,
+    mappedComponentOrderId: invoice.mappedComponentOrderId,
+    createdAt: invoice.createdAt,
+    updatedAt: invoice.updatedAt
+  };
+}
+
+/**
  * Show Modern Invoice Preview Studio
  */
 export function showInvoicePreview(invoice, defaultTab = 'invoice') {
-  currentViewingInvoice = invoice;
+  const normalizedInvoice = normalizeInvoiceForDisplay(invoice);
+  currentViewingInvoice = normalizedInvoice;
   currentPreviewTab = defaultTab;
 
   const listContainer = document.getElementById('invoice-list-container');
@@ -1568,11 +1641,11 @@ export function showInvoicePreview(invoice, defaultTab = 'invoice') {
 
   const exportBtnText = document.getElementById('btn-export-to-component-order-text');
   if (exportBtnText) {
-    const mappedId = invoice.mappedComponentOrderId || invoice.metadata?.component_order_id;
+    const mappedId = normalizedInvoice.mappedComponentOrderId || normalizedInvoice.metadata?.component_order_id;
     exportBtnText.textContent = mappedId ? `Sync to Component Order #${mappedId}` : 'Add List to Component Order';
   }
 
-  renderActivePreview(invoice);
+  renderActivePreview(normalizedInvoice);
 }
 
 function renderActivePreview(invoice) {
@@ -1592,9 +1665,12 @@ function renderActivePreview(invoice) {
  * 1. Customer-Facing Tax Invoice / Bill of Supply
  */
 function renderCustomerTaxInvoice(container, invoice) {
-  const meta = invoice.metadata || {};
-  const cust = invoice.customer || {};
-  const items = invoice.items || [];
+  const normalized = normalizeInvoiceForDisplay(invoice);
+  const meta = normalized.metadata || {};
+  const cust = normalized.customer || {};
+  const del = normalized.delivery || {};
+  const threshold = del.deliveryThreshold !== undefined ? del.deliveryThreshold : 700;
+  const items = normalized.items || [];
   const words = numberToWords(cust.grand_total || 0);
   const safeQrSrc = sanitizeUrl('./payment-qr.jpg', { allowRelative: true });
 
@@ -1669,7 +1745,7 @@ function renderCustomerTaxInvoice(container, invoice) {
               <td style="padding:8px 6px; text-align:center; color:#64748b;">${idx + 1}</td>
               <td style="padding:8px 10px; font-weight:600; color:#0f172a;">${escapeHtml(item.name)}</td>
               <td style="padding:8px 6px; text-align:center; font-weight:700;">${escapeHtml(qty)}</td>
-              <td style="padding:8px 8px; text-align:right; font-family:monospace;">₹${escapeHtml(excl)}</td>
+              <td style="padding:8px 8px; text-align:right; font-family:monospace;">₹${excl.toFixed(2)}</td>
               <td style="padding:8px 6px; text-align:center; color:#64748b;">${parseFloat((normRate * 100).toFixed(2))}%</td>
               <td style="padding:8px 8px; text-align:right; font-family:monospace; color:#334155;">₹${incl.toFixed(2)}</td>
               <td style="padding:8px 10px; text-align:right; font-family:monospace; font-weight:700; color:#0f172a;">₹${lineTotal.toFixed(2)}</td>
@@ -1710,17 +1786,17 @@ function renderCustomerTaxInvoice(container, invoice) {
           ` : ''}
           <div style="display:flex; justify-content:space-between; padding:4px 0;">
             <span style="color:#64748b;">
-              Delivery Fee ${cust.is_free_delivery ? '<span style="color:#10b981; font-weight:bold;">(Free ≥ ₹700)</span>' : ''}:
+              Delivery Fee ${cust.is_free_delivery ? `<span style="color:#10b981; font-weight:bold;">(Free ≥ ₹${escapeHtml(threshold)})</span>` : ''}:
             </span>
-            <span style="font-family:monospace; font-weight:600;">₹${(cust.delivery_fee || 0).toFixed(2)}</span>
+            <span style="font-family:monospace; font-weight:600;">₹${Number(cust.delivery_fee || 0).toFixed(2)}</span>
           </div>
           <div style="display:flex; justify-content:space-between; padding:4px 0;">
             <span style="color:#64748b;">Round Off Adjustment:</span>
-            <span style="font-family:monospace; color:#64748b;">${(cust.round_off >= 0 ? '+' : '')}₹${(cust.round_off || 0).toFixed(2)}</span>
+            <span style="font-family:monospace; color:#64748b;">${(cust.round_off >= 0 ? '+' : '')}₹${Number(cust.round_off || 0).toFixed(2)}</span>
           </div>
           <div style="display:flex; justify-content:space-between; border-top:2px solid #1e3a5f; padding-top:8px; margin-top:4px; font-size:15px; font-weight:800; color:#1e3a5f;">
             <span>INVOICE GRAND TOTAL:</span>
-            <span style="font-family:monospace;">₹${cust.grand_total || 0}.00</span>
+            <span style="font-family:monospace;">₹${Number(cust.grand_total || 0).toFixed(2)}</span>
           </div>
         </div>
       </div>
@@ -1748,11 +1824,12 @@ function renderCustomerTaxInvoice(container, invoice) {
  * 2. Internal Procurement & Profit Report (matching C:\INVOICE)
  */
 function renderInternalProfitReport(container, invoice) {
-  const meta = invoice.metadata || {};
-  const cust = invoice.customer || {};
-  const intnl = invoice.internal || {};
-  const del = invoice.delivery || {};
-  const items = invoice.items || [];
+  const normalized = normalizeInvoiceForDisplay(invoice);
+  const meta = normalized.metadata || {};
+  const cust = normalized.customer || {};
+  const intnl = normalized.internal || {};
+  const del = normalized.delivery || {};
+  const items = normalized.items || [];
 
   container.innerHTML = `
     <div class="invoice-preview-card" id="printable-profit-report" style="background:#fffbeb; border:1px solid #fde68a;">
@@ -1787,6 +1864,12 @@ function renderInternalProfitReport(container, invoice) {
           <div style="font-size:10px; color:#92400e; font-weight:700; text-transform:uppercase;">Gross Profit</div>
           <div style="font-size:16px; font-weight:800; color:#10b981; margin-top:2px;">${formatCurrency(intnl.gross_profit_products)}</div>
         </div>
+        ${(cust.discount || 0) > 0 ? `
+        <div style="background:#fff; border:1px solid #fcd34d; padding:10px; border-radius:6px; text-align:center;">
+          <div style="font-size:10px; color:#92400e; font-weight:700; text-transform:uppercase;">Order Discount</div>
+          <div style="font-size:16px; font-weight:800; color:#ef4444; margin-top:2px;">- ${formatCurrency(cust.discount)}</div>
+        </div>
+        ` : ''}
         <div style="background:#fff; border:1px solid #fcd34d; padding:10px; border-radius:6px; text-align:center;">
           <div style="font-size:10px; color:#92400e; font-weight:700; text-transform:uppercase;">Logistics Cost</div>
           <div style="font-size:16px; font-weight:800; color:#ef4444; margin-top:2px;">${formatCurrency(intnl.delivery_expense)}</div>
@@ -1833,8 +1916,8 @@ function renderInternalProfitReport(container, invoice) {
               <td style="padding:6px; text-align:right; font-family:monospace;">₹${lineTotal.toFixed(2)}</td>
               <td style="padding:6px; text-align:right; font-family:monospace; font-weight:bold; color:#059669;">₹${grossProfit.toFixed(2)}</td>
               <td style="padding:6px; text-align:center;">
-                <span class="margin-pill ${netMarginPct >= 24 ? 'high' : 'mid'}">
-                  +${netMarginPct.toFixed(1)}%
+                <span class="margin-pill ${netMarginPct >= 24 ? 'high' : netMarginPct >= 15 ? 'mid' : 'low'}">
+                  ${netMarginPct > 0 ? '+' : ''}${netMarginPct.toFixed(1)}%
                 </span>
               </td>
             </tr>
@@ -1917,33 +2000,45 @@ function renderWholesalerDispatchSheet(container, invoice) {
 /**
  * Generate formatted WhatsApp message
  */
-function generateInvoiceWhatsAppText(invoice) {
-  const meta = invoice.metadata || {};
-  const cust = invoice.customer || {};
-  const items = invoice.items || [];
+export function generateInvoiceWhatsAppText(invoice) {
+  const normalized = normalizeInvoiceForDisplay(invoice);
+  const meta = normalized.metadata || {};
+  const cust = normalized.customer || {};
+  const del = normalized.delivery || {};
+  const items = normalized.items || [];
+  const threshold = del.deliveryThreshold !== undefined ? del.deliveryThreshold : 700;
 
   let text = `🧾 *INVOICE — PROJECT MAFIA*\n`;
-  text += `📄 *Invoice No:* ${meta.invoice_no}\n`;
-  text += `👤 *Customer:* ${meta.customer_name}\n`;
-  if (meta.component_order_id || invoice.mappedComponentOrderId) {
-    text += `📦 *Component Order Ref:* #${meta.component_order_id || invoice.mappedComponentOrderId}\n`;
+  text += `📄 *Invoice No:* ${meta.invoice_no || 'N/A'}\n`;
+  text += `👤 *Customer:* ${meta.customer_name || 'Customer'}\n`;
+  if (meta.component_order_id || normalized.mappedComponentOrderId) {
+    text += `📦 *Component Order Ref:* #${meta.component_order_id || normalized.mappedComponentOrderId}\n`;
   }
-  text += `📅 *Date:* ${meta.invoice_date}\n`;
+  text += `📅 *Date:* ${meta.invoice_date || getLocalDateString()}\n`;
   text += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n`;
 
   items.forEach((item, idx) => {
-    text += `${idx + 1}. *${item.name}* (x${item.quantity}) — ₹${item.line_total.toFixed(2)}\n`;
+    const qty = Number(item.quantity || 0);
+    const lineTotal = Number(item.line_total || 0);
+    text += `${idx + 1}. *${item.name || 'Component'}* (x${qty}) — ₹${lineTotal.toFixed(2)}\n`;
   });
 
   text += `\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
-  text += `Subtotal (Taxable): ₹${(cust.subtotal || 0).toFixed(2)}\n`;
-  text += `Total GST: ₹${(cust.total_gst || 0).toFixed(2)}\n`;
-  if (cust.is_free_delivery) {
-    text += `Delivery Fee: *FREE (Order ≥ ₹700)*\n`;
-  } else {
-    text += `Delivery Fee: ₹${(cust.delivery_fee || 0).toFixed(2)}\n`;
+  text += `Subtotal (Taxable): ₹${Number(cust.subtotal || 0).toFixed(2)}\n`;
+  text += `Total GST: ₹${Number(cust.total_gst || 0).toFixed(2)}\n`;
+  if ((cust.discount || 0) > 0) {
+    text += `Discount: - ₹${Number(cust.discount).toFixed(2)}\n`;
   }
-  text += `*GRAND TOTAL: ₹${cust.grand_total || 0}.00*\n`;
+  if (cust.is_free_delivery) {
+    text += `Delivery Fee: *FREE (Order ≥ ₹${threshold})*\n`;
+  } else {
+    text += `Delivery Fee: ₹${Number(cust.delivery_fee || 0).toFixed(2)}\n`;
+  }
+  if (Math.abs(cust.round_off || 0) >= 0.005) {
+    const ro = Number(cust.round_off || 0);
+    text += `Round Off: ${ro >= 0 ? '+' : '-'}₹${Math.abs(ro).toFixed(2)}\n`;
+  }
+  text += `*GRAND TOTAL: ₹${Number(cust.grand_total || 0).toFixed(2)}*\n`;
   text += `Payment Status: *${meta.payment_status || 'Pending'}*\n`;
   text += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
   text += `⚡ Thank you for choosing Project Mafia!`;

@@ -82,9 +82,6 @@ export default defineConfig({
           if (id.includes('projectRecipes')) {
             return 'recipe-data';
           }
-          if (id.includes('seedData')) {
-            return 'seed-data';
-          }
         },
       },
     },

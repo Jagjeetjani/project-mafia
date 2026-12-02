@@ -526,18 +526,24 @@ export function showUndoToast(message, onUndo, duration = 8000) {
   }, duration);
 }
 
-// Confirm dialog
+// Confirm dialog (stacks safely over an already-open primary modal)
 export function showConfirm(title, message) {
   return new Promise((resolve) => {
+    if (typeof document === 'undefined') {
+      resolve(false);
+      return;
+    }
+
     const overlay = document.getElementById('modal-overlay');
     const container = document.getElementById('modal-container');
+    const hasOpenPrimaryModal = Boolean(overlay && container && !overlay.classList.contains('hidden'));
     const safeTitle = escapeHtml(title);
     const safeMessage = escapeHtml(message).replace(/\n/g, '<br/>');
 
-    container.innerHTML = `
+    const markup = `
       <div class="modal-header">
         <h2>${safeTitle}</h2>
-        <button class="modal-close" id="confirm-cancel-x">
+        <button class="modal-close" id="confirm-cancel-x" type="button">
           <span class="material-icons-round">close</span>
         </button>
       </div>
@@ -549,27 +555,84 @@ export function showConfirm(title, message) {
         </div>
       </div>
       <div class="modal-footer">
-        <button class="btn-secondary" id="confirm-cancel">Cancel</button>
-        <button class="btn-danger" id="confirm-ok">
+        <button type="button" class="btn-secondary" id="confirm-cancel">Cancel</button>
+        <button type="button" class="btn-danger" id="confirm-ok">
           <span class="material-icons-round">delete</span>
           <span>Confirm</span>
         </button>
       </div>
     `;
 
+    const controller = new AbortController();
+
+    if (hasOpenPrimaryModal) {
+      document.getElementById('submodal-overlay')?.remove();
+      const subOverlay = document.createElement('div');
+      subOverlay.id = 'submodal-overlay';
+      subOverlay.className = 'modal-overlay';
+      subOverlay.style.zIndex = '10050';
+      subOverlay.innerHTML = `<div class="modal-container" style="max-width:460px;">${markup}</div>`;
+      document.body.appendChild(subOverlay);
+
+      let settled = false;
+      const cleanup = (result) => {
+        if (settled) return;
+        settled = true;
+        controller.abort();
+        subOverlay.remove();
+        resolve(result);
+      };
+
+      const closeX = /** @type {HTMLElement | null} */ (subOverlay.querySelector('#confirm-cancel-x'));
+      const cancelBtn = /** @type {HTMLElement | null} */ (subOverlay.querySelector('#confirm-cancel'));
+      const okBtn = /** @type {HTMLElement | null} */ (subOverlay.querySelector('#confirm-ok'));
+      if (closeX) closeX.onclick = () => cleanup(false);
+      if (cancelBtn) cancelBtn.onclick = () => cleanup(false);
+      if (okBtn) okBtn.onclick = () => cleanup(true);
+      subOverlay.onclick = (e) => {
+        if (e.target === subOverlay) cleanup(false);
+      };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          cleanup(false);
+        }
+      }, { signal: controller.signal });
+      return;
+    }
+
+    if (!overlay || !container) {
+      resolve(false);
+      return;
+    }
+
+    container.innerHTML = markup;
     overlay.classList.remove('hidden');
 
+    let settled = false;
     const cleanup = (result) => {
+      if (settled) return;
+      settled = true;
+      controller.abort();
+      overlay.onclick = null;
       overlay.classList.add('hidden');
       resolve(result);
     };
 
-    document.getElementById('confirm-cancel-x').onclick = () => cleanup(false);
-    document.getElementById('confirm-cancel').onclick = () => cleanup(false);
-    document.getElementById('confirm-ok').onclick = () => cleanup(true);
+    const closeX = /** @type {HTMLElement | null} */ (container.querySelector('#confirm-cancel-x'));
+    const cancelBtn = /** @type {HTMLElement | null} */ (container.querySelector('#confirm-cancel'));
+    const okBtn = /** @type {HTMLElement | null} */ (container.querySelector('#confirm-ok'));
+    if (closeX) closeX.onclick = () => cleanup(false);
+    if (cancelBtn) cancelBtn.onclick = () => cleanup(false);
+    if (okBtn) okBtn.onclick = () => cleanup(true);
     overlay.onclick = (e) => {
       if (e.target === overlay) cleanup(false);
     };
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        cleanup(false);
+      }
+    }, { signal: controller.signal });
   });
 }
 

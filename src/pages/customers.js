@@ -2,14 +2,15 @@
 /**
  * Customers Page — Customer management with order history
  */
-import { getAll, add, update, remove } from '../db.js';
+import { getAll, add, bulkAdd, update, remove, buildLinkedMaterialIdSet, isProjectProcurementOrder } from '../db.js';
 import {
-  formatCurrency, formatDate, normalizeStatus, getStatusLabel, getInitials, showToast, showConfirm, debounce, cleanCustomerName, escapeHtml, normalizeId, idsEqual, isAlreadyBound, sanitizePhoneForWhatsApp, getDisplayId
+  formatCurrency, formatDate, normalizeStatus, getStatusLabel, getInitials, showToast, showConfirm, debounce, cleanCustomerName, escapeHtml, normalizeId, idsEqual, isAlreadyBound, sanitizePhoneForWhatsApp, getDisplayId, round2
 } from '../utils.js';
 import { isAdmin } from '../auth.js';
 
 let customers = [];
 let searchQuery = '';
+let isAutoSyncingCustomers = false;
 
 export function renderCustomers() {
   return `
@@ -68,6 +69,60 @@ function customerMatchesOrder(customer, orderName, orderPhone) {
   return Boolean(cClean && oClean && cClean === oClean);
 }
 
+/**
+ * Aggregate a customer's order history without double-counting Project procurement tickets.
+ * @param {Record<string, any>} customer
+ * @param {Array<Record<string, any>>} [projectOrders]
+ * @param {Array<Record<string, any>>} [materialOrders]
+ * @param {Array<Record<string, any>>} [assignmentOrders]
+ * @param {Set<string> | null} [precomputedLinkedSet]
+ */
+export function computeCustomerMetrics(
+  customer,
+  projectOrders = [],
+  materialOrders = [],
+  assignmentOrders = [],
+  precomputedLinkedSet = null
+) {
+  const linkedSet = precomputedLinkedSet || buildLinkedMaterialIdSet(projectOrders);
+  const custProjects = (projectOrders || []).filter(o => customerMatchesOrder(customer, o.name, o.phone));
+  const custAssignments = (assignmentOrders || []).filter(o => customerMatchesOrder(customer, o.customerName, o.contactNo));
+
+  const matchedMaterials = (materialOrders || []).filter(o => customerMatchesOrder(customer, o.customerName, o.contactNo));
+  const custMaterials = matchedMaterials.filter(o => !isProjectProcurementOrder(o, linkedSet));
+  const procurementTicketCount = matchedMaterials.length - custMaterials.length;
+
+  const totalSpent = round2(
+    custProjects.reduce((s, o) => s + (parseFloat(o.payment) || 0), 0) +
+    custMaterials.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0) +
+    custAssignments.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0)
+  );
+  const totalReceived = round2(
+    custProjects.reduce((s, o) => s + (parseFloat(o.received) || 0), 0) +
+    custMaterials.reduce((s, o) => s + (parseFloat(o.received) || 0), 0) +
+    custAssignments.reduce((s, o) => s + (parseFloat(o.received) || 0), 0)
+  );
+  const totalPending = round2(
+    custProjects.reduce((s, o) => s + (parseFloat(o.pending) || 0), 0) +
+    custMaterials.reduce((s, o) => s + (parseFloat(o.balance) || 0), 0) +
+    custAssignments.reduce((s, o) => s + (parseFloat(o.balance !== undefined ? o.balance : ((parseFloat(o.totalPrice) || 0) - (parseFloat(o.received) || 0))) || 0), 0)
+  );
+
+  return {
+    custProjects,
+    custMaterials,
+    custAssignments,
+    procurementTicketCount,
+    projectCount: custProjects.length + custAssignments.length,
+    materialCount: custMaterials.length,
+    assignmentCount: custAssignments.length,
+    totalOrders: custProjects.length + custMaterials.length + custAssignments.length,
+    totalSpent,
+    totalReceived,
+    totalPending
+  };
+}
+
 async function loadCustomers() {
   customers = await getAll('customers');
 
@@ -86,23 +141,17 @@ async function loadCustomers() {
     getAll('materialOrders'),
     getAll('assignmentOrders')
   ]);
+  const linkedMaterialIdSet = buildLinkedMaterialIdSet(projectOrders);
 
   const customerData = customers.map(c => {
-    const projOrders = projectOrders.filter(o => customerMatchesOrder(c, o.name, o.phone));
-    const matOrders = materialOrders.filter(o => customerMatchesOrder(c, o.customerName, o.contactNo));
-    const assignOrders = assignmentOrders.filter(o => customerMatchesOrder(c, o.customerName, o.contactNo));
-
-    const totalSpent = projOrders.reduce((s, o) => s + (parseFloat(o.payment) || 0), 0)
-      + matOrders.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0)
-      + assignOrders.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0);
-
+    const metrics = computeCustomerMetrics(c, projectOrders, materialOrders, assignmentOrders, linkedMaterialIdSet);
     return {
       ...c,
-      projectCount: projOrders.length + assignOrders.length,
-      materialCount: matOrders.length,
-      assignmentCount: assignOrders.length,
-      totalOrders: projOrders.length + matOrders.length + assignOrders.length,
-      totalSpent,
+      projectCount: metrics.projectCount,
+      materialCount: metrics.materialCount,
+      assignmentCount: metrics.assignmentCount,
+      totalOrders: metrics.totalOrders,
+      totalSpent: metrics.totalSpent,
     };
   });
 
@@ -308,53 +357,65 @@ export function openCustomerModal(customer = null) {
 }
 
 async function autoSyncCustomers() {
-  const [projectOrders, materialOrders, assignmentOrders, existingCustomers] = await Promise.all([
-    getAll('projectOrders'),
-    getAll('materialOrders'),
-    getAll('assignmentOrders'),
-    getAll('customers'),
-  ]);
+  if (isAutoSyncingCustomers) return;
+  const syncBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-auto-sync-customers'));
+  isAutoSyncingCustomers = true;
+  if (syncBtn) syncBtn.disabled = true;
 
-  const existingNames = new Set(existingCustomers.map(c => cleanCustomerName(c.name)?.toLowerCase()).filter(Boolean));
-  const existingPhones = new Set(existingCustomers.map(c => sanitizePhoneForWhatsApp(c.phone)).filter(Boolean));
+  try {
+    const [projectOrders, materialOrders, assignmentOrders, existingCustomers] = await Promise.all([
+      getAll('projectOrders'),
+      getAll('materialOrders'),
+      getAll('assignmentOrders'),
+      getAll('customers'),
+    ]);
 
-  const customerMap = new Map();
+    const existingNames = new Set(existingCustomers.map(c => cleanCustomerName(c.name)?.toLowerCase()).filter(Boolean));
+    const existingPhones = new Set(existingCustomers.map(c => sanitizePhoneForWhatsApp(c.phone)).filter(Boolean));
 
-  const considerRecord = (rawName, rawPhone) => {
-    const cleanName = cleanCustomerName(rawName);
-    const normPhone = sanitizePhoneForWhatsApp(rawPhone);
-    if (!cleanName) return;
-    if (existingNames.has(cleanName.toLowerCase())) return;
-    if (normPhone && existingPhones.has(normPhone)) return;
+    const customerMap = new Map();
 
-    const key = normPhone || cleanName.toLowerCase();
-    if (!customerMap.has(key)) {
-      customerMap.set(key, {
-        name: cleanName,
-        phone: rawPhone || '',
-      });
-    } else if (rawPhone && !customerMap.get(key).phone) {
-      customerMap.get(key).phone = rawPhone;
+    const considerRecord = (rawName, rawPhone) => {
+      const cleanName = cleanCustomerName(rawName);
+      const normPhone = sanitizePhoneForWhatsApp(rawPhone);
+      if (!cleanName) return;
+      if (existingNames.has(cleanName.toLowerCase())) return;
+      if (normPhone && existingPhones.has(normPhone)) return;
+
+      const key = normPhone || cleanName.toLowerCase();
+      if (!customerMap.has(key)) {
+        customerMap.set(key, {
+          name: cleanName,
+          phone: rawPhone || '',
+        });
+      } else if (rawPhone && !customerMap.get(key).phone) {
+        customerMap.get(key).phone = rawPhone;
+      }
+    };
+
+    projectOrders.forEach(o => considerRecord(o.name, o.phone));
+    materialOrders.forEach(o => considerRecord(o.customerName, o.contactNo));
+    assignmentOrders.forEach(o => considerRecord(o.customerName, o.contactNo));
+
+    const recordsToCreate = Array.from(customerMap.values());
+    const addedCount = recordsToCreate.length > 0 ? await bulkAdd('customers', recordsToCreate) : 0;
+
+    if (addedCount > 0) {
+      showToast(`Synced ${addedCount} clean customer records from orders`);
+    } else {
+      showToast('All customers are already up-to-date', 'info');
     }
-  };
 
-  projectOrders.forEach(o => considerRecord(o.name, o.phone));
-  materialOrders.forEach(o => considerRecord(o.customerName, o.contactNo));
-  assignmentOrders.forEach(o => considerRecord(o.customerName, o.contactNo));
-
-  let addedCount = 0;
-  for (const customer of customerMap.values()) {
-    await add('customers', customer);
-    addedCount++;
+    await loadCustomers();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast('Error syncing customers: ' + msg, 'error');
+  } finally {
+    isAutoSyncingCustomers = false;
+    if (syncBtn && document.body.contains(syncBtn)) {
+      syncBtn.disabled = false;
+    }
   }
-
-  if (addedCount > 0) {
-    showToast(`Synced ${addedCount} clean customer records from orders`);
-  } else {
-    showToast('All customers are already up-to-date', 'info');
-  }
-
-  await loadCustomers();
 }
 
 /**
@@ -372,19 +433,16 @@ export async function openCustomerHistoryModal(customer) {
     getAll('assignmentOrders')
   ]);
 
-  const custProjects = projectOrders.filter(p => customerMatchesOrder(customer, p.name, p.phone));
-  const custMaterials = materialOrders.filter(m => customerMatchesOrder(customer, m.customerName, m.contactNo));
-  const custAssignments = assignmentOrders.filter(a => customerMatchesOrder(customer, a.customerName, a.contactNo));
-
-  const totalSpent = custProjects.reduce((s, o) => s + (parseFloat(o.payment) || 0), 0) +
-                     custMaterials.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0) +
-                     custAssignments.reduce((s, o) => s + (parseFloat(o.totalPrice) || 0), 0);
-  const totalReceived = custProjects.reduce((s, o) => s + (parseFloat(o.received) || 0), 0) +
-                        custMaterials.reduce((s, o) => s + (parseFloat(o.received) || 0), 0) +
-                        custAssignments.reduce((s, o) => s + (parseFloat(o.received) || 0), 0);
-  const totalPending = custProjects.reduce((s, o) => s + (parseFloat(o.pending) || 0), 0) +
-                       custMaterials.reduce((s, o) => s + (parseFloat(o.balance) || 0), 0) +
-                       custAssignments.reduce((s, o) => s + (parseFloat(o.balance !== undefined ? o.balance : ((parseFloat(o.totalPrice) || 0) - (parseFloat(o.received) || 0))) || 0), 0);
+  const {
+    custProjects,
+    custMaterials,
+    custAssignments,
+    procurementTicketCount,
+    totalOrders,
+    totalSpent,
+    totalReceived,
+    totalPending
+  } = computeCustomerMetrics(customer, projectOrders, materialOrders, assignmentOrders);
 
   container.innerHTML = `
     <div class="modal-header">
@@ -403,7 +461,7 @@ export async function openCustomerHistoryModal(customer) {
       <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(110px, 1fr)); gap:12px; background:var(--bg-tertiary); padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-primary);">
         <div>
           <div style="font-size:0.75rem; color:var(--text-tertiary);">Total Orders</div>
-          <div style="font-size:1.2rem; font-weight:700;">${custProjects.length + custMaterials.length + custAssignments.length}</div>
+          <div style="font-size:1.2rem; font-weight:700;">${totalOrders}</div>
         </div>
         <div>
           <div style="font-size:0.75rem; color:var(--text-tertiary);">Total Value</div>
@@ -506,8 +564,13 @@ export async function openCustomerHistoryModal(customer) {
           <span class="material-icons-round" style="color:var(--accent-green); font-size:18px;">shopping_cart</span>
           Material / Component Orders (${custMaterials.length})
         </h3>
+        ${procurementTicketCount > 0 ? `
+          <div style="font-size:0.75rem; color:var(--text-tertiary); margin-bottom:8px;">
+            Excludes ${procurementTicketCount} linked project procurement ticket(s) already tracked under Project Orders above.
+          </div>
+        ` : ''}
         ${custMaterials.length === 0 ? `
-          <div style="font-size:0.85rem; color:var(--text-tertiary); padding:12px; background:var(--bg-card); border-radius:var(--radius-sm); border:1px solid var(--border-secondary);">No material orders for this client.</div>
+          <div style="font-size:0.85rem; color:var(--text-tertiary); padding:12px; background:var(--bg-card); border-radius:var(--radius-sm); border:1px solid var(--border-secondary);">No standalone material orders for this client.</div>
         ` : `
           <div class="table-scroll">
             <table class="data-table" style="font-size:0.8rem;">

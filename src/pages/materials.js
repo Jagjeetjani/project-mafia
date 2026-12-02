@@ -953,13 +953,21 @@ export async function openConsolidatedProcurementModal() {
     });
 
     // Confirm Batch button
+    let isConfirmingBatch = false;
     document.getElementById('btn-confirm-batch')?.addEventListener('click', async () => {
-      const lotId = document.getElementById('batch-lot-id').value.trim();
-      const porterCharge = parseFloat(document.getElementById('batch-porter-charge').value) || 0;
-      const wholesaler = document.getElementById('batch-wholesaler-name').value.trim() || 'Rajindra Electronics';
+      if (isConfirmingBatch) return;
+
+      const confirmBtn = document.getElementById('btn-confirm-batch');
+      const lotId = document.getElementById('batch-lot-id')?.value.trim() || '';
+      const porterCharge = parseFloat(document.getElementById('batch-porter-charge')?.value) || 0;
+      const wholesaler = document.getElementById('batch-wholesaler-name')?.value.trim() || 'Rajindra Electronics';
 
       if (!lotId) {
         showToast('Please specify a Lot Identifier (e.g. LOT-12)', 'error');
+        return;
+      }
+      if (porterCharge < 0) {
+        showToast('Porter delivery charge cannot be negative', 'error');
         return;
       }
 
@@ -975,15 +983,28 @@ export async function openConsolidatedProcurementModal() {
       );
       if (!confirmed) return;
 
-      const batchedCount = await batchOrdersIntoLot(orderIds, lotId, porterCharge, wholesaler);
-      showToast(`Successfully batched ${batchedCount} orders into ${lotId}!`, 'success');
+      isConfirmingBatch = true;
+      if (confirmBtn) confirmBtn.disabled = true;
 
-      // Refresh procurement view and material orders page
-      procurement = await getConsolidatedProcurement(currentFilter);
-      renderView();
-      await loadMaterialOrders();
-      renderMaterialStats();
-      await updateBadges();
+      try {
+        const batchedCount = await batchOrdersIntoLot(orderIds, lotId, porterCharge, wholesaler);
+        showToast(`Successfully batched ${batchedCount} orders into ${lotId}!`, 'success');
+
+        // Refresh procurement view and material orders page
+        procurement = await getConsolidatedProcurement(currentFilter);
+        renderView();
+        await loadMaterialOrders();
+        renderMaterialStats();
+        await updateBadges();
+      } catch (err) {
+        console.error('Error batching procurement orders:', err);
+        showToast('Error batching orders: ' + (err?.message || 'Unexpected error'), 'error');
+      } finally {
+        isConfirmingBatch = false;
+        if (confirmBtn && document.body.contains(confirmBtn)) {
+          confirmBtn.disabled = false;
+        }
+      }
     });
 
     // Print button with automatic inline fallback if popup blocker is active
@@ -1565,20 +1586,31 @@ export async function openCreateLotModal(orderIds = []) {
   document.getElementById('modal-cancel').onclick = () => overlay.classList.add('hidden');
   overlay.onclick = (e) => { if (e.target === overlay) overlay.classList.add('hidden'); };
 
+  let isCreatingLot = false;
   document.getElementById('btn-confirm-create-lot').onclick = async () => {
+    if (isCreatingLot) return;
+    const createBtn = document.getElementById('btn-confirm-create-lot');
     const form = document.getElementById('create-lot-form');
     const formData = new FormData(form);
-    const lotId = formData.get('lotId')?.trim().toUpperCase();
-    const wholesaler = formData.get('wholesaler')?.trim();
-    const porterCharge = parseFloat(formData.get('porterCharge')) || 0;
+    const lotId = formData.get('lotId')?.toString().trim().toUpperCase();
+    const date = formData.get('date')?.toString().trim() || getLocalDateString();
+    const wholesaler = formData.get('wholesaler')?.toString().trim();
+    const porterCharge = parseFloat(formData.get('porterCharge')?.toString() || '0') || 0;
 
     if (!lotId) {
       showToast('Please enter a valid LOT ID', 'error');
       return;
     }
+    if (porterCharge < 0) {
+      showToast('Porter delivery charge cannot be negative', 'error');
+      return;
+    }
+
+    isCreatingLot = true;
+    if (createBtn) createBtn.disabled = true;
 
     try {
-      await batchOrdersIntoLot(orderIds, lotId, porterCharge, wholesaler, 'Equal Split');
+      await batchOrdersIntoLot(orderIds, lotId, porterCharge, wholesaler, 'Equal Split', { date });
       showToast(`Successfully created ${lotId} with ${orderIds.length} numbered lists!`, 'success');
       overlay.classList.add('hidden');
 
@@ -1596,7 +1628,12 @@ export async function openCreateLotModal(orderIds = []) {
         openLotPdfModal(lotId);
       }, 200);
     } catch (err) {
-      showToast('Error creating lot: ' + err.message, 'error');
+      showToast('Error creating lot: ' + (err?.message || 'Unexpected error'), 'error');
+    } finally {
+      isCreatingLot = false;
+      if (createBtn && document.body.contains(createBtn)) {
+        createBtn.disabled = false;
+      }
     }
   };
 }

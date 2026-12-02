@@ -39,24 +39,39 @@ export function normalizeGstRate(rawRate, fallback = 0.18) {
 }
 
 export function calculateInvoice(items = [], deliveryParams = {}, metadata = {}) {
-  const rawDiscount = parseFloat(deliveryParams.discount !== undefined ? deliveryParams.discount : (metadata.discount || 0)) || 0;
+  const safeItems = Array.isArray(items) ? items.filter(it => it && typeof it === 'object') : [];
+  /** @type {Record<string, any>} */
+  const safeDelivery = (deliveryParams && typeof deliveryParams === 'object') ? deliveryParams : {};
+  /** @type {Record<string, any>} */
+  const safeMeta = (metadata && typeof metadata === 'object') ? metadata : {};
+
+  const parsedDiscount = parseFloat(safeDelivery.discount !== undefined ? safeDelivery.discount : (safeMeta.discount || 0));
+  const rawDiscount = Number.isFinite(parsedDiscount) ? Math.max(0, parsedDiscount) : 0;
+  const parsedPaidDel = parseFloat(safeDelivery.paidDeliveryFee);
+  const parsedPackMisc = parseFloat(safeDelivery.packagingMisc);
+  const parsedCustFee = parseFloat(safeDelivery.customerDeliveryFeeAmount !== undefined ? safeDelivery.customerDeliveryFeeAmount : 50);
+  const parsedThreshold = parseFloat(safeDelivery.deliveryThreshold !== undefined ? safeDelivery.deliveryThreshold : 700);
+
   const delivery = {
-    deliveryService: deliveryParams.deliveryService || "Direct Handover / Self Pickup",
-    paidDeliveryFee: parseFloat(deliveryParams.paidDeliveryFee) || 0,
-    packagingMisc: parseFloat(deliveryParams.packagingMisc) || 0,
-    customerDeliveryFeeAmount: parseFloat(deliveryParams.customerDeliveryFeeAmount !== undefined ? deliveryParams.customerDeliveryFeeAmount : 50),
-    deliveryThreshold: parseFloat(deliveryParams.deliveryThreshold !== undefined ? deliveryParams.deliveryThreshold : 700),
-    discount: Math.max(0, rawDiscount)
+    deliveryService: safeDelivery.deliveryService || "Direct Handover / Self Pickup",
+    paidDeliveryFee: Number.isFinite(parsedPaidDel) ? Math.max(0, parsedPaidDel) : 0,
+    packagingMisc: Number.isFinite(parsedPackMisc) ? Math.max(0, parsedPackMisc) : 0,
+    customerDeliveryFeeAmount: Number.isFinite(parsedCustFee) ? Math.max(0, parsedCustFee) : 50,
+    deliveryThreshold: Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 700,
+    discount: rawDiscount
   };
 
   let subtotal = 0;
   let totalWholesaleCost = 0;
   const calculatedItems = [];
 
-  for (const item of items) {
-    const rawQty = parseFloat(item.quantity !== undefined ? item.quantity : (item.qty !== undefined ? item.qty : 1));
-    const qty = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 1;
-    const wholesaleUnitCost = parseFloat(item.wholesale_unit_cost !== undefined ? item.wholesale_unit_cost : (item.wholesaleCost || 0)) || 0;
+  for (const item of safeItems) {
+    const hasExplicitQty = item.quantity !== undefined && item.quantity !== null && item.quantity !== '';
+    const rawQty = parseFloat(hasExplicitQty ? item.quantity : (item.qty !== undefined && item.qty !== null && item.qty !== '' ? item.qty : 1));
+    const qty = Number.isFinite(rawQty) ? Math.max(0, rawQty) : 1;
+
+    const rawWholesale = parseFloat(item.wholesale_unit_cost !== undefined ? item.wholesale_unit_cost : (item.wholesaleCost || 0));
+    const wholesaleUnitCost = Number.isFinite(rawWholesale) ? Math.max(0, rawWholesale) : 0;
     const gstRate = (item.gst_rate !== undefined && item.gst_rate !== null && item.gst_rate !== '')
       ? normalizeGstRate(item.gst_rate, 0.18)
       : (item.gstPct !== undefined && item.gstPct !== null && item.gstPct !== ''
@@ -64,8 +79,10 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
           : 0.18);
 
     // Step 1: Resolve unit price excl. tax (explicit pre-tax -> back-calculate from tax-inclusive -> 25% target margin).
-    const rawExcl = parseFloat(item.unit_price_excl_tax !== undefined ? item.unit_price_excl_tax : (item.unitPriceExclTax || 0)) || 0;
-    const rawIncl = parseFloat(item.unit_price_incl_gst !== undefined ? item.unit_price_incl_gst : (item.unitPriceInclGst || 0)) || 0;
+    const parsedExcl = parseFloat(item.unit_price_excl_tax !== undefined ? item.unit_price_excl_tax : (item.unitPriceExclTax || 0));
+    const parsedIncl = parseFloat(item.unit_price_incl_gst !== undefined ? item.unit_price_incl_gst : (item.unitPriceInclGst || 0));
+    const rawExcl = Number.isFinite(parsedExcl) ? Math.max(0, parsedExcl) : 0;
+    const rawIncl = Number.isFinite(parsedIncl) ? Math.max(0, parsedIncl) : 0;
     let unitPriceExclTax = 0;
     if (rawExcl > 0) {
       unitPriceExclTax = parseFloat(rawExcl.toFixed(2));
@@ -173,15 +190,15 @@ export function calculateInvoice(items = [], deliveryParams = {}, metadata = {})
     },
     delivery,
     metadata: {
-      customer_name: metadata.customer_name || metadata.customerName || "Customer",
-      phone: metadata.phone || metadata.customerPhone || "N/A",
-      delivery_address: metadata.delivery_address || metadata.customerAddress || "N/A",
-      order_notes: metadata.order_notes || metadata.notes || "",
-      invoice_no: metadata.invoice_no || metadata.invoiceNumber || generateDefaultInvoiceNo(),
-      invoice_date: metadata.invoice_date || metadata.date || getLocalDateString(),
-      order_type: metadata.order_type || metadata.orderType || "Component Order",
-      payment_status: metadata.payment_status || metadata.paymentStatus || "Pending",
-      component_order_id: metadata.component_order_id !== undefined ? metadata.component_order_id : null
+      customer_name: safeMeta.customer_name || safeMeta.customerName || "Customer",
+      phone: safeMeta.phone || safeMeta.customerPhone || "N/A",
+      delivery_address: safeMeta.delivery_address || safeMeta.customerAddress || "N/A",
+      order_notes: safeMeta.order_notes || safeMeta.notes || "",
+      invoice_no: safeMeta.invoice_no || safeMeta.invoiceNumber || generateDefaultInvoiceNo(),
+      invoice_date: safeMeta.invoice_date || safeMeta.date || getLocalDateString(),
+      order_type: safeMeta.order_type || safeMeta.orderType || "Component Order",
+      payment_status: safeMeta.payment_status || safeMeta.paymentStatus || "Pending",
+      component_order_id: safeMeta.component_order_id !== undefined ? safeMeta.component_order_id : null
     }
   };
 }
