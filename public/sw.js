@@ -8,6 +8,7 @@ const PRECACHE_ASSETS = [
   './index.html',
   './manifest.json',
   './logo.png',
+  './logo-maskable.png',
   './favicon.png',
   './apple-touch-icon.png',
   './payment-qr.jpg'
@@ -73,6 +74,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
   if (isBypassHost(url.hostname)) return;
+  if (url.origin === self.location.origin && url.pathname.startsWith('/__/')) return;
 
   // Font stylesheets & font binaries (cross-origin): Stale-while-revalidate in dedicated font cache
   if (isFontRequest(url.hostname)) {

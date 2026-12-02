@@ -7,9 +7,11 @@ const requiredFiles = [
   'sw.js',
   'manifest.json',
   'logo.png',
+  'logo-maskable.png',
   'favicon.png',
   'apple-touch-icon.png',
-  'payment-qr.jpg'
+  'payment-qr.jpg',
+  '404.html'
 ];
 
 for (const rel of requiredFiles) {
