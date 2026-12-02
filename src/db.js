@@ -1883,32 +1883,6 @@ export async function linkProjectToMaterial(projectId, materialOrderId, miscExpe
   return project;
 }
 
-export async function resetProjectOrdersToSeed(seedOrders) {
-  await clearStore('projectOrders');
-  const items = JSON.parse(JSON.stringify(seedOrders));
-  for (let i = 0; i < items.length; i++) {
-    items[i].id = items[i].id ?? (i + 1);
-    items[i].displayId = items[i].displayId ?? items[i].id;
-  }
-  await bulkSaveToLocalStore('projectOrders', items);
-  await cloudBulkSave('projectOrders', items);
-  memoryCache.set('projectOrders', items);
-  return items.length;
-}
-
-export async function resetMaterialOrdersToSeed(seedOrders) {
-  await clearStore('materialOrders');
-  const items = JSON.parse(JSON.stringify(seedOrders));
-  for (let i = 0; i < items.length; i++) {
-    items[i].id = items[i].id ?? (i + 1);
-    items[i].displayId = items[i].displayId ?? items[i].id;
-  }
-  await bulkSaveToLocalStore('materialOrders', items);
-  await cloudBulkSave('materialOrders', items);
-  memoryCache.set('materialOrders', items);
-  return items.length;
-}
-
 // === Project Recipes & Bill of Materials (BOM) ===
 
 export async function getProjectTemplates() {

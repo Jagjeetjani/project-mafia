@@ -63,44 +63,49 @@ vi.mock('idb', () => ({
   }))
 }));
 
-import { calculateInvoice } from '../src/invoiceCalculator.js';
+import { calculateInvoice, calculateSellingUnitPrice } from '../src/invoiceCalculator.js';
 import { setTestSessionUser as setCurrentUser } from '../src/auth.js';
 import { resetDbStateForTests } from '../src/db.js';
 import { openInvoiceStudioModal } from '../src/pages/invoices.js';
 
-describe('Phase 2 — Per-Item GST Calculation Accuracy (HIGH-06)', () => {
-  it('sums per-item GST accurately across 0%, 5%, 12%, and 18% GST items and reconciles line totals', () => {
+describe('Phase 2 — GST-Free 25% Markup Pricing Accuracy (Updated v1.1)', () => {
+  it('calculates multi-item invoice totals accurately without GST and reconciles line totals', () => {
     const result = calculateInvoice([
-      { name: 'Exempt Book', quantity: 2, unit_price_excl_tax: 200, gst_rate: 0, wholesale_unit_cost: 120 },
-      { name: 'Solar Cell', quantity: 1, unit_price_excl_tax: 400, gst_rate: 0.05, wholesale_unit_cost: 300 },
-      { name: 'Adapter', quantity: 1, unit_price_excl_tax: 500, gst_rate: 0.12, wholesale_unit_cost: 350 },
-      { name: 'ESP32 Board', quantity: 2, unit_price_excl_tax: 500, gst_rate: 0.18, wholesale_unit_cost: 400 }
+      { name: 'Exempt Book', quantity: 2, selling_unit_price: 200, wholesale_unit_cost: 120 },
+      { name: 'Solar Cell', quantity: 1, selling_unit_price: 400, wholesale_unit_cost: 300 },
+      { name: 'Adapter', quantity: 1, selling_unit_price: 500, wholesale_unit_cost: 350 },
+      { name: 'ESP32 Board', quantity: 2, selling_unit_price: 500, wholesale_unit_cost: 400 }
     ], {
       customerDeliveryFeeAmount: 0,
       deliveryThreshold: 0
     });
 
-    // Subtotals: 400 + 400 + 500 + 1000 = 2300
+    // Subtotals: 400 + 400 + 500 + 1000 = 2300 (zero GST added)
+    expect(result.pricingModel).toBe('no_gst_v2');
     expect(result.customer.subtotal).toBe(2300);
-    // Per-item GST: 0 + 20 + 60 + 180 = 260 (NOT 2300 * 0.18 = 414!)
-    expect(result.customer.total_gst).toBe(260);
-    expect(result.customer.product_bill).toBe(2560);
-    expect(result.customer.grand_total).toBe(2560);
+    expect('total_gst' in result.customer).toBe(false);
+    expect(result.customer.product_bill).toBe(2300);
+    expect(result.customer.grand_total).toBe(2300);
 
-    // Sum of calculated item line totals must exactly equal subtotal + total_gst
+    // Sum of calculated item line totals must exactly equal subtotal
     const sumLineTotals = result.items.reduce((s, item) => s + item.line_total, 0);
-    expect(sumLineTotals).toBe(result.customer.subtotal + result.customer.total_gst);
+    expect(sumLineTotals).toBe(result.customer.subtotal);
+
+    // Gross profit = selling revenue (2300) - wholesale total (240 + 300 + 350 + 800 = 1690) = 610
+    expect(result.internal.gross_profit_products).toBe(610);
   });
 
-  it('auto-calculates 25% target margin pre-tax price using item gst_rate instead of hardcoded 18%', () => {
+  it('auto-calculates fixed 25% markup rounded to nearest whole rupee without GST', () => {
+    expect(calculateSellingUnitPrice(400)).toBe(500);
     const result = calculateInvoice([
-      { name: '5% Tax Item', quantity: 1, wholesale_unit_cost: 400, gst_rate: 0.05 }
+      { name: '5% Legacy-Flagged Item', quantity: 1, wholesale_unit_cost: 400, gst_rate: 0.05 }
     ], { deliveryThreshold: 10000 });
 
-    // Target incl. GST = 400 * 1.25 = 500 -> pre-tax = round(500 / 1.05) = 476
-    expect(result.items[0].unit_price_excl_tax).toBe(476);
-    expect(result.items[0].line_gst).toBe(23.8);
-    expect(result.customer.total_gst).toBe(23.8);
+    // Wholesale 400 * 1.25 = 500 selling price, 0 GST
+    expect(result.items[0].selling_unit_price).toBe(500);
+    expect(result.items[0].gross_profit).toBe(100);
+    expect(result.customer.subtotal).toBe(500);
+    expect('line_gst' in result.items[0]).toBe(false);
   });
 });
 
@@ -120,29 +125,29 @@ describe('Phase 2 — Invoice Studio Input Focus Preservation (HIGH-06)', () => 
     await openInvoiceStudioModal({
       metadata: { customer_name: 'Test Buyer', invoice_no: 'INV-TEST' },
       items: [
-        { name: 'Relay Module', quantity: 2, unit_price_excl_tax: 100, gst_rate: 0.12, wholesale_unit_cost: 60 }
+        { name: 'Relay Module', quantity: 2, selling_unit_price: 100, wholesale_unit_cost: 60 }
       ],
       delivery: { deliveryThreshold: 10000 }
     });
 
-    const pretaxInput = document.querySelector('.item-input-pretax[data-idx="0"]');
+    const sellingInput = document.querySelector('.item-input-selling[data-idx="0"]');
     const nameInput = document.querySelector('.item-input-name[data-idx="0"]');
     const wholesaleInput = document.querySelector('.item-input-wholesale[data-idx="0"]');
-    expect(pretaxInput).not.toBeNull();
+    expect(sellingInput).not.toBeNull();
+    expect(document.getElementById('sum-gst')).toBeNull();
 
-    // Simulate user typing into pre-tax price field
-    pretaxInput.focus();
-    pretaxInput.value = '150';
-    pretaxInput.dispatchEvent(new Event('input', { bubbles: true }));
+    // Simulate user typing into selling price field
+    sellingInput.focus();
+    sellingInput.value = '150';
+    sellingInput.dispatchEvent(new Event('input', { bubbles: true }));
 
     // Focus must remain on the exact same DOM node!
-    expect(document.activeElement).toBe(pretaxInput);
-    expect(document.querySelector('.item-input-pretax[data-idx="0"]')).toBe(pretaxInput);
+    expect(document.activeElement).toBe(sellingInput);
+    expect(document.querySelector('.item-input-selling[data-idx="0"]')).toBe(sellingInput);
 
-    // Line total & GST summary must still update live (2 * 150 * 1.12 = 336 + default ₹50 delivery since < ₹700 = ₹386)
+    // Line total & summary update live (2 * 150 = 300 + ₹50 delivery since < ₹700 = ₹350)
     expect(document.getElementById('sum-subtotal').textContent).toContain('300');
-    expect(document.getElementById('sum-gst').textContent).toContain('36');
-    expect(document.getElementById('sum-grand-total').textContent).toContain('386');
+    expect(document.getElementById('sum-grand-total').textContent).toContain('350');
 
     // Simulate editing name and wholesale cost in-place
     nameInput.focus();

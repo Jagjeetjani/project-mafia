@@ -595,9 +595,10 @@ export function showConfirm(title, message) {
       document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
           e.stopPropagation();
+          e.stopImmediatePropagation();
           cleanup(false);
         }
-      }, { signal: controller.signal });
+      }, { signal: controller.signal, capture: true });
       return;
     }
 
@@ -709,9 +710,10 @@ export function showPrompt({
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
+        e.stopImmediatePropagation();
         finish(null);
       }
-    }, { signal: controller.signal });
+    }, { signal: controller.signal, capture: true });
   });
 }
 
@@ -802,9 +804,10 @@ export function showMultiInputModal({
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
+        e.stopImmediatePropagation();
         finish(null);
       }
-    }, { signal: controller.signal });
+    }, { signal: controller.signal, capture: true });
   });
 }
 

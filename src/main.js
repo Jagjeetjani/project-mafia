@@ -1138,7 +1138,7 @@ function setupKeyboardShortcuts() {
       if (search) search.blur();
 
       const overlay = document.getElementById('modal-overlay');
-      if (overlay && !overlay.classList.contains('hidden')) {
+      if (!document.getElementById('submodal-overlay') && overlay && !overlay.classList.contains('hidden')) {
         closeModalOverlay();
       }
 

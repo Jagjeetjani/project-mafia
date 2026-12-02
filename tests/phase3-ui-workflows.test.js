@@ -444,7 +444,7 @@ describe('Phase 3 — Non-Blocking Prompt Modals, Viewport Zoom & Responsive CSS
 
     subOverlay.querySelector('input[name="name"]').value = 'Laser Cut Box';
     subOverlay.querySelector('input[name="wholesaleCost"]').value = '320';
-    subOverlay.querySelector('input[name="gstPct"]').value = '12';
+    subOverlay.querySelector('input[name="sellingPrice"]').value = '0';
     subOverlay.querySelector('#multi-prompt-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
 
     await vi.waitFor(() => {
@@ -452,6 +452,7 @@ describe('Phase 3 — Non-Blocking Prompt Modals, Viewport Zoom & Responsive CSS
       expect(document.getElementById('inv-items-count').textContent).toBe('1');
       const itemInputs = Array.from(document.querySelectorAll('#inv-items-container input.inv-item-name, #inv-items-container input[type="text"]'));
       expect(itemInputs.some(i => i.value === 'Laser Cut Box')).toBe(true);
+      expect(document.querySelector('.item-input-selling').value).toBe('400');
     });
 
     expect(document.getElementById('modal-overlay').classList.contains('hidden')).toBe(false);

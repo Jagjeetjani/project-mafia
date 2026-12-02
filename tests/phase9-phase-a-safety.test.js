@@ -135,12 +135,14 @@ import { syncCustomerDirectory } from '../src/main.js';
 import { openConsolidatedProcurementModal } from '../src/pages/materials.js';
 import { renderWorkPortal, initWorkPortal } from '../src/pages/workPortal.js';
 import { renderPorterBatches, initPorterBatches, openBatchModal } from '../src/pages/porterBatches.js';
-import { calculateInvoice } from '../src/invoiceCalculator.js';
+import { calculateInvoice, calculateSellingUnitPrice, roundNearestRupee } from '../src/invoiceCalculator.js';
+import { showConfirm } from '../src/utils.js';
 import {
   openInvoiceStudioModal,
   showInvoicePreview,
   generateInvoiceWhatsAppText,
-  normalizeInvoiceForDisplay
+  normalizeInvoiceForDisplay,
+  isHistoricalGstInvoice
 } from '../src/pages/invoices.js';
 import {
   renderCustomers,
@@ -166,12 +168,16 @@ describe('Phase A — Task A1: Remove seedData PII from runtime bundle', () => {
     setupBaseDom();
   });
 
-  it('contains zero imports or manualChunks references to seedData.js in runtime code and Vite config', () => {
+  it('removed src/seedData.js completely and contains zero references in runtime code, db helpers, and Vite config', () => {
     const mainSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/main.js'), 'utf8');
     const viteSrc = fs.readFileSync(path.resolve(process.cwd(), 'vite.config.js'), 'utf8');
+    const dbSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/db.js'), 'utf8');
 
+    expect(fs.existsSync(path.resolve(process.cwd(), 'src/seedData.js'))).toBe(false);
     expect(mainSrc).not.toContain('seedData');
     expect(mainSrc).not.toContain('forceSyncPreloadedData');
+    expect(dbSrc).not.toContain('resetProjectOrdersToSeed');
+    expect(dbSrc).not.toContain('resetMaterialOrdersToSeed');
     expect(viteSrc).not.toContain('seedData');
     expect(viteSrc).not.toContain('seed-data');
   });
@@ -266,6 +272,35 @@ describe('Phase A — Task A2: Consolidated Procurement Modal Confirmation Flow'
     expect(updatedOrder.batchId).toBe('LOT-55');
     const batches = await getAll('porterBatches');
     expect(batches.some(b => b.lotId === 'LOT-55')).toBe(true);
+  });
+
+  it('closes only #submodal-overlay on Escape without closing the underlying open modal', async () => {
+    const overlay = document.getElementById('modal-overlay');
+    const container = document.getElementById('modal-container');
+    container.innerHTML = '<div id="parent-preserved">Open Modal Content</div>';
+    overlay.classList.remove('hidden');
+
+    // Simulate a lower document Escape listener (matching main.js global Escape shortcut pattern)
+    let lowerClosedParent = false;
+    const ac = new AbortController();
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !document.getElementById('submodal-overlay')) {
+        lowerClosedParent = true;
+      }
+    }, { signal: ac.signal });
+
+    const confirmPromise = showConfirm('Confirm Action', 'Cancel only top modal on Escape');
+    expect(document.getElementById('submodal-overlay')).not.toBeNull();
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    const res = await confirmPromise;
+    ac.abort();
+
+    expect(res).toBe(false);
+    expect(document.getElementById('submodal-overlay')).toBeNull();
+    expect(overlay.classList.contains('hidden')).toBe(false);
+    expect(lowerClosedParent).toBe(false);
+    expect(document.getElementById('parent-preserved').textContent).toBe('Open Modal Content');
   });
 });
 
@@ -463,11 +498,42 @@ describe('Phase A — Task A5: Invoice, Preview & WhatsApp Calculation Consisten
     `;
   });
 
-  it('aligns Studio, Tax Invoice, Profit Report, and WhatsApp Quotation across fractional qty, discount, mixed GST, custom threshold, and rounding', () => {
+  it('enforces fixed 25% wholesale markup with nearest-rupee rounding and GST-free profit calculation', () => {
+    expect(calculateSellingUnitPrice(100)).toBe(125);
+    expect(calculateSellingUnitPrice(200)).toBe(250);
+    expect(calculateSellingUnitPrice(500)).toBe(625);
+    expect(calculateSellingUnitPrice(999)).toBe(1249);
+    expect(calculateSellingUnitPrice(999.50)).toBe(1249);
+    expect(calculateSellingUnitPrice(1000)).toBe(1250);
+    expect(calculateSellingUnitPrice(1500)).toBe(1875);
+    expect(calculateSellingUnitPrice(2000)).toBe(2500);
+
+    // Rounding boundaries & integer paise consistency
+    expect(calculateSellingUnitPrice(102)).toBe(128); // 102 * 1.25 = 127.50 -> 128
+    expect(calculateSellingUnitPrice(0.40)).toBe(1);  // 0.40 * 1.25 = 0.50 -> 1
+    expect(calculateSellingUnitPrice(0.39)).toBe(0);  // 0.39 * 1.25 = 0.4875 -> 0
+    expect(roundNearestRupee(1248.75)).toBe(1249);
+    expect(roundNearestRupee(1249.375)).toBe(1249);
+
+    const calc1000 = calculateInvoice(
+      [{ name: 'Controller Kit', quantity: 1, wholesale_unit_cost: 1000 }],
+      { deliveryThreshold: 700, customerDeliveryFeeAmount: 50 },
+      { invoice_no: 'INV-1000', customer_name: 'Buyer One' }
+    );
+    expect(calc1000.items[0].selling_unit_price).toBe(1250);
+    expect(calc1000.items[0].gross_profit).toBe(250); // 1250 - 1000
+    expect(calc1000.items[0].net_margin_pct).toBe(25);
+    expect(calc1000.customer.subtotal).toBe(1250);
+    expect(calc1000.customer.delivery_fee).toBe(0);
+    expect(calc1000.customer.grand_total).toBe(1250);
+    expect(calc1000.internal.final_net_profit).toBe(250);
+  });
+
+  it('aligns Studio, Customer Invoice, Profit Report, and WhatsApp Quotation without GST across multi-item, qty, discount, and delivery', () => {
     const rawInvoice = {
       items: [
-        { name: 'Wire Roll', quantity: 1.5, unit_price_excl_tax: 120.33, gst_rate: 0.18, wholesale_unit_cost: 90 },
-        { name: 'Resistor Pack', quantity: 3, unit_price_excl_tax: 40, gst_rate: 0.05, wholesale_unit_cost: 25 }
+        { name: 'Wire Roll', quantity: 1.5, wholesale_unit_cost: 90, selling_unit_price: 120.33 },
+        { name: 'Resistor Pack', quantity: 3, wholesale_unit_cost: 40 } // auto 25% -> 50 each, 150 total
       ],
       delivery: {
         deliveryThreshold: 500,
@@ -487,32 +553,35 @@ describe('Phase A — Task A5: Invoice, Preview & WhatsApp Calculation Consisten
     const calculated = calculateInvoice(rawInvoice.items, rawInvoice.delivery, rawInvoice.metadata);
     const normalized = normalizeInvoiceForDisplay({
       ...rawInvoice,
-      customer: { grand_total: 999999 } // Stale mismatched summary must be reconciled
+      customer: { grand_total: 999999 } // Non-historical mismatched summary must reconcile
     });
 
     expect(normalized.customer.grand_total).toBe(calculated.customer.grand_total);
     expect(normalized.customer.discount).toBe(25.5);
 
-    // WhatsApp text must use exact same single-source numbers (discount, threshold, roundoff, grand total)
-    const waText = generateInvoiceWhatsAppText({
-      ...rawInvoice,
-      customer: { subtotal: calculated.customer.subtotal } // partial/uncomputed items should not crash
-    });
+    // WhatsApp text uses single-source numbers and omits GST / Taxable labels
+    const waText = generateInvoiceWhatsAppText(rawInvoice);
+    expect(waText).not.toMatch(/Total GST|Taxable/i);
+    expect(waText).toContain(`Subtotal: ₹${calculated.customer.subtotal.toFixed(2)}`);
     expect(waText).toContain('Discount: - ₹25.50');
     expect(waText).toContain(`Delivery Fee: ₹${calculated.customer.delivery_fee.toFixed(2)}`);
     expect(waText).toContain(`*GRAND TOTAL: ₹${calculated.customer.grand_total.toFixed(2)}*`);
 
-    // Preview rendering matches exact totals without hardcoded ₹700 threshold on free delivery
+    // Customer Invoice Preview & Profit Report use dynamic threshold and omit GST columns/rows
     const freeDeliveryInv = calculateInvoice(
-      [{ name: 'Kit Box', quantity: 1, unit_price_excl_tax: 500, gst_rate: 0.18, wholesale_unit_cost: 350 }],
-      { deliveryThreshold: 500, discount: 15 },
+      [{ name: 'Kit Box', quantity: 1, wholesale_unit_cost: 400 }], // 400 * 1.25 = 500
+      { deliveryThreshold: 450, discount: 15 },
       rawInvoice.metadata
     );
     showInvoicePreview(freeDeliveryInv, 'invoice');
-    const taxHtml = document.getElementById('invoice-preview-content').innerHTML;
-    expect(taxHtml).toContain('(Free ≥ ₹500)');
-    expect(taxHtml).toContain(`₹${freeDeliveryInv.customer.grand_total.toFixed(2)}`);
-    expect(generateInvoiceWhatsAppText(freeDeliveryInv)).toContain('FREE (Order ≥ ₹500)');
+    const customerHtml = document.getElementById('invoice-preview-content').innerHTML;
+    expect(customerHtml).toContain('CUSTOMER INVOICE / BILL OF SUPPLY');
+    expect(customerHtml).not.toContain('TAX INVOICE');
+    expect(customerHtml).not.toContain('Total GST');
+    expect(customerHtml).not.toContain('Excl. Tax');
+    expect(customerHtml).toContain('(Free ≥ ₹450)');
+    expect(customerHtml).toContain(`₹${freeDeliveryInv.customer.grand_total.toFixed(2)}`);
+    expect(generateInvoiceWhatsAppText(freeDeliveryInv)).toContain('FREE (Order ≥ ₹450)');
 
     showInvoicePreview(freeDeliveryInv, 'profit');
     const profitHtml = document.getElementById('invoice-preview-content').innerHTML;
@@ -520,31 +589,79 @@ describe('Phase A — Task A5: Invoice, Preview & WhatsApp Calculation Consisten
     expect(profitHtml).toContain('₹15.00');
   });
 
-  it('guards zero-value, empty, null, and negative inputs without NaN or negative invoice totals and toggles studio header columns cleanly', async () => {
-    const emptyCalc = calculateInvoice(null, null, null);
+  it('preserves archived historical GST invoices untouched without recalculating stored figures', () => {
+    const historicalGstInvoice = {
+      id: 'inv_legacy_99',
+      metadata: {
+        invoice_no: 'PM-HIST-099',
+        customer_name: 'Legacy Buyer',
+        invoice_date: '2026-10-15',
+        payment_status: 'Paid'
+      },
+      items: [
+        { name: 'Arduino Uno', quantity: 2, wholesale_unit_cost: 300, unit_price_excl_tax: 400, gst_rate: 0.18, unit_price_incl_gst: 472, line_gst: 144, line_total: 944, wholesale_total: 600, gross_profit: 344 }
+      ],
+      customer: { subtotal: 800, total_gst: 144, delivery_fee: 0, is_free_delivery: true, round_off: 0, grand_total: 944 },
+      internal: { total_wholesale_cost: 600, gross_profit_products: 344, delivery_expense: 0, delivery_fee_charged: 0, final_net_profit: 344, final_net_margin_on_wholesale_pct: 57.33 },
+      delivery: { deliveryThreshold: 700, customerDeliveryFeeAmount: 50, deliveryService: 'Porter' }
+    };
+
+    expect(isHistoricalGstInvoice(historicalGstInvoice)).toBe(true);
+    const preserved = normalizeInvoiceForDisplay(historicalGstInvoice);
+    expect(preserved.customer.subtotal).toBe(800);
+    expect(preserved.customer.total_gst).toBe(144);
+    expect(preserved.customer.grand_total).toBe(944);
+
+    const histWa = generateInvoiceWhatsAppText(historicalGstInvoice);
+    expect(histWa).toContain('Subtotal (Taxable): ₹800.00');
+    expect(histWa).toContain('Total GST (Archived): ₹144.00');
+    expect(histWa).toContain('*GRAND TOTAL: ₹944.00*');
+  });
+
+  it('handles zero-value, empty, and excess-discount invoices safely while rejecting invalid negative/NaN wholesale costs and quantities', async () => {
+    // Empty & zero-value invoices never produce NaN or negative totals
+    const emptyCalc = calculateInvoice([], {}, {});
     expect(emptyCalc.customer.grand_total).toBe(0);
+    expect(emptyCalc.customer.delivery_fee).toBe(0);
     expect(Number.isNaN(emptyCalc.internal.final_net_profit)).toBe(false);
 
-    const zeroAndNegativeCalc = calculateInvoice(
-      [{ name: 'Zero Component', quantity: 0, wholesale_unit_cost: -100, unit_price_excl_tax: -50, gst_rate: 0.18 }],
-      { customerDeliveryFeeAmount: -25, deliveryThreshold: 0, discount: -10 },
+    const zeroValueCalc = calculateInvoice(
+      [{ name: 'Zero Cost Freebie', quantity: 1, wholesale_unit_cost: 0 }],
+      { customerDeliveryFeeAmount: -25, deliveryThreshold: 0, discount: 999 },
       {}
     );
-    expect(zeroAndNegativeCalc.customer.grand_total).toBe(0);
-    expect(zeroAndNegativeCalc.customer.delivery_fee).toBe(0);
-    expect(Number.isNaN(zeroAndNegativeCalc.internal.final_net_profit)).toBe(false);
+    expect(zeroValueCalc.customer.grand_total).toBe(0);
+    expect(zeroValueCalc.customer.discount).toBe(0);
+    expect(zeroValueCalc.customer.delivery_fee).toBe(0);
     expect(() => generateInvoiceWhatsAppText({ items: [{ name: 'Minimal Item', quantity: 1 }], delivery: {}, metadata: {} })).not.toThrow();
+
+    // Excess discount cannot yield negative payable amount
+    const cappedDiscountCalc = calculateInvoice(
+      [{ name: 'Sensor', quantity: 1, wholesale_unit_cost: 100 }],
+      { discount: 9999, deliveryThreshold: 700, customerDeliveryFeeAmount: 50 },
+      {}
+    );
+    expect(cappedDiscountCalc.customer.appliedDiscount ?? cappedDiscountCalc.customer.discount).toBe(125);
+    expect(cappedDiscountCalc.customer.grand_total).toBe(0);
+
+    // Strict rejection of invalid wholesale costs & invalid quantities
+    expect(() => calculateSellingUnitPrice(-10)).toThrow(/non-negative/i);
+    expect(() => calculateInvoice([{ name: 'Neg Cost', quantity: 1, wholesale_unit_cost: -100 }])).toThrow(/Invalid wholesale cost/i);
+    expect(() => calculateInvoice([{ name: 'NaN Cost', quantity: 1, wholesale_unit_cost: 'abc' }])).toThrow(/Invalid wholesale cost/i);
+    expect(() => calculateInvoice([{ name: 'Zero Qty', quantity: 0, wholesale_unit_cost: 100 }])).toThrow(/Invalid quantity/i);
+    expect(() => calculateInvoice([{ name: 'Neg Qty', quantity: -2, wholesale_unit_cost: 100 }])).toThrow(/Invalid quantity/i);
+    expect(() => calculateInvoice([{ name: 'NaN Qty', quantity: 'xyz', wholesale_unit_cost: 100 }])).toThrow(/Invalid quantity/i);
 
     await openInvoiceStudioModal({
       metadata: { customer_name: 'Grid Check' },
-      items: [{ name: 'Sensor', quantity: 1, unit_price_excl_tax: 100, gst_rate: 0.18, wholesale_unit_cost: 60 }]
+      items: [{ name: 'Sensor', quantity: 1, wholesale_unit_cost: 60 }]
     });
     const headerRow = document.getElementById('inv-items-header');
     const toggle = /** @type {HTMLInputElement} */ (document.getElementById('check-show-internal-profit'));
-    expect(headerRow.style.gridTemplateColumns).toContain('2.2fr');
+    expect(headerRow.style.gridTemplateColumns).toBe('2.3fr 0.8fr 1fr 1fr 1fr 1fr auto');
     toggle.checked = false;
     toggle.dispatchEvent(new Event('change'));
-    expect(headerRow.style.gridTemplateColumns).toBe('2.2fr 0.8fr 1fr 1fr 1fr 1fr auto');
+    expect(headerRow.style.gridTemplateColumns).toBe('2.3fr 0.8fr 1fr 1fr auto');
   });
 });
 

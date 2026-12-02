@@ -205,7 +205,7 @@ describe('Phase 5 (PRA-CRIT-02) — Offline IDB-First Boot, Restart Overlay & Re
   });
 });
 
-describe('Phase 5 (PRA-HIGH-01) — Invoice GST Normalization, +Custom Item & Discounts', () => {
+describe('Phase 5 (PRA-HIGH-01) — GST-Free 25% Markup Pricing, +Custom Item & Discounts', () => {
   beforeEach(() => {
     localStorage.clear();
     resetPersistentSimulation();
@@ -213,41 +213,41 @@ describe('Phase 5 (PRA-HIGH-01) — Invoice GST Normalization, +Custom Item & Di
     setCurrentUser({ id: 1, username: 'admin', name: 'Owner', role: 'admin' });
   });
 
-  it('normalizes percent vs decimal GST rates, preserves decimals, supports discounts and tax-inclusive back-calc', () => {
+  it('retains legacy normalizeGstRate helper, computes GST-free 25% markup with paise precision, discounts & delivery', () => {
     expect(normalizeGstRate(18)).toBe(0.18);
     expect(normalizeGstRate(0.18)).toBe(0.18);
     expect(normalizeGstRate(0)).toBe(0);
     expect(normalizeGstRate('5')).toBe(0.05);
     expect(normalizeGstRate('0.28')).toBe(0.28);
 
-    // Custom 200 @ 18% -> 36 GST; Catalog 100 @ 5% -> 5 GST; Tax-inclusive 112 @ 12% -> 100 base + 12 GST
+    // Item 1: manual rate 200 -> 200; Item 2: auto 25% on 100 -> 125 * 1.5 = 187.50; Item 3: auto 25% on 999 -> 1249
     const res = calculateInvoice([
-      { name: 'Custom 18%', quantity: 1, wholesale_unit_cost: 100, unit_price_excl_tax: 200, gst_rate: 18 },
-      { name: 'Book 5%', quantity: 1.5, wholesale_unit_cost: 50, unit_price_excl_tax: 100.5, gst_rate: 0.05 },
-      { name: 'Sensor Incl 12%', quantity: 1, wholesale_unit_cost: 70, unit_price_incl_gst: 112, gst_rate: 0.12 }
+      { name: 'Custom Rate', quantity: 1, wholesale_unit_cost: 100, selling_unit_price: 200 },
+      { name: 'Fractional Kit', quantity: 1.5, wholesale_unit_cost: 100 },
+      { name: 'Boundary Item', quantity: 1, wholesale_unit_cost: 999 }
     ], {
       customerDeliveryFeeAmount: 50,
       deliveryThreshold: 700,
       discount: 25
     });
 
-    expect(res.items[0].gst_rate).toBe(0.18);
-    expect(res.items[0].line_gst).toBe(36);
-    expect(res.items[1].line_total_excl_tax).toBe(150.75);
-    expect(res.items[1].line_gst).toBe(7.55);
-    expect(res.items[2].unit_price_excl_tax).toBe(100);
-    expect(res.items[2].line_gst).toBe(12);
+    expect(res.pricingModel).toBe('no_gst_v2');
+    expect(res.items[0].line_total).toBe(200);
+    expect(res.items[1].selling_unit_price).toBe(125);
+    expect(res.items[1].line_total).toBe(187.5);
+    expect(res.items[2].selling_unit_price).toBe(1249);
+    expect(res.items[2].gross_profit).toBe(250);
 
-    // subtotal = 200 + 150.75 + 100 = 450.75; gst = 36 + 7.55 + 12 = 55.55
-    expect(res.customer.subtotal).toBe(450.75);
-    expect(res.customer.total_gst).toBe(55.55);
+    // subtotal = 200 + 187.5 + 1249 = 1636.50; - discount 25 = 1611.50 (>= 700 free delivery) -> rounded 1612
+    expect(res.customer.subtotal).toBe(1636.5);
+    expect('total_gst' in res.customer).toBe(false);
     expect(res.customer.discount).toBe(25);
-    // 450.75 + 55.54 - 25 = 481.29 (< 700 threshold -> +50 delivery -> 531.29 -> rounded 531)
-    expect(res.customer.delivery_fee).toBe(50);
-    expect(res.customer.grand_total).toBe(531);
+    expect(res.customer.delivery_fee).toBe(0);
+    expect(res.customer.round_off).toBe(0.5);
+    expect(res.customer.grand_total).toBe(1612);
   });
 
-  it('adds Custom Item with 18% -> 0.18 in Invoice Studio modal (not 1800%) and updates discount totals live', async () => {
+  it('adds Custom Item with auto 25% markup (no GST input) in Invoice Studio modal and updates discount totals live', async () => {
     document.body.innerHTML = `
       <div id="toast-container"></div>
       <div id="modal-overlay" class="hidden"><div id="modal-container"></div></div>
@@ -259,26 +259,28 @@ describe('Phase 5 (PRA-HIGH-01) — Invoice GST Normalization, +Custom Item & Di
     await new Promise(r => setTimeout(r, 20));
 
     const promptForm = document.getElementById('multi-prompt-form');
+    expect(promptForm.querySelector('input[name="gstPct"]')).toBeNull();
     promptForm.querySelector('input[name="name"]').value = 'Custom Enclosure';
     promptForm.querySelector('input[name="wholesaleCost"]').value = '100';
-    promptForm.querySelector('input[name="gstPct"]').value = '18';
+    promptForm.querySelector('input[name="sellingPrice"]').value = '0';
     promptForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await new Promise(r => setTimeout(r, 20));
 
-    // Set Pre-Tax rate to 200 and delivery threshold to 0 (free)
-    const preTaxInput = document.querySelector('.item-input-pretax');
-    preTaxInput.value = '200';
-    preTaxInput.dispatchEvent(new Event('input', { bubbles: true }));
+    // Auto 25% markup: 100 -> 125 selling price; then manual override to 200
+    expect(document.querySelector('.item-input-selling').value).toBe('125');
+    expect(document.getElementById('sum-gst')).toBeNull();
 
-    expect(document.querySelector('.item-input-gst').value).toBe('0.18');
+    const sellingInput = document.querySelector('.item-input-selling');
+    sellingInput.value = '200';
+    sellingInput.dispatchEvent(new Event('input', { bubbles: true }));
     expect(document.getElementById('sum-subtotal').textContent).toContain('200.00');
-    expect(document.getElementById('sum-gst').textContent).toContain('36.00');
 
     // Apply ₹10 order discount
     const discInput = document.getElementById('inv-discount');
     discInput.value = '10';
     discInput.dispatchEvent(new Event('input', { bubbles: true }));
     expect(document.getElementById('sum-discount').textContent).toContain('10.00');
+    expect(document.getElementById('sum-grand-total').textContent).toContain('240.00');
   });
 });
 
